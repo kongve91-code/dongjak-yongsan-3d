@@ -1,6 +1,6 @@
 {
-  "version": "1.0.0",
-  "generatedAt": "2026-12-27T05:52:20.586Z",
+  "version": "2.0.0",
+  "generatedAt": "2026-12-27T06:21:44.177Z",
   "originLat": 37.5176,
   "originLon": 126.958,
   "minLat": 37.474,
@@ -21,19 +21,23 @@
   "orthoH": 3664,
   "waterLevel": 5.2,
   "stats": {
-    "buildingCount": 43377,
-    "buildingVertices": 228296,
+    "buildingCount": 42942,
+    "buildingVertices": 226327,
+    "registryMatchedCount": 5958,
+    "storeCount": 45797,
     "bridgeCount": 11,
     "cyclewayCount": 541,
     "roadCount": 1565,
     "stationCount": 76,
     "bikeRentalCount": 450,
-    "searchIndexCount": 3683
+    "searchIndexCount": 52291
   },
   "sources": [
     "AWS Open Data Terrarium DEM (z=15)",
     "Esri World Imagery (z=16)",
-    "Overture Maps 2026-12-16.0 Buildings (OSM + 3D-GloBFP)",
+    "Overture Maps 2026-12-16.0 Buildings & Places",
+    "소상공인시장진흥공단 상가(상권)정보 20260930 (공공데이터포털 15083033)",
+    "서울특별시 건축물대장 표제부 정보 (서울 열린데이터광장 OA-22424)",
     "OpenStreetMap (Overpass API)",
     "Open-Meteo Weather API"
   ]

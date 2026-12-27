@@ -1,11 +1,14 @@
 import * as THREE from 'three';
 import {
+  BuildingFootprintData,
   CourseDef,
+  formatFloorLabel,
   headingToCompass,
   latLonToWorld,
   QUICK_PRESETS,
   SearchItem,
   SimMode,
+  StoresAndMeta,
   ThemeId,
   WeatherState,
   WorldMeta,
@@ -21,6 +24,10 @@ export interface HudCallbacks {
   onToggleBikeCam: () => void;
   onToggleAutoGear: () => void;
   onToggleSound: () => boolean;
+  onToggleSigns: () => boolean;
+  onFocusBuilding: (bIdx: number, mode: SimMode) => void;
+  onFocusStore: (sIdx: number) => void;
+  onCloseInspector: () => void;
 }
 
 export class HudController {
@@ -42,9 +49,22 @@ export class HudController {
   private readonly elWxTemp = document.getElementById('wx-temp')!;
   private readonly elWxWind = document.getElementById('wx-wind')!;
   private readonly elPinsBtn = document.getElementById('btn-pins')!;
+  private readonly elSignsBtn = document.getElementById('btn-signs')!;
   private readonly elMapToggle = document.getElementById('btn-map-toggle')!;
   private readonly elMinimapPanel = document.getElementById('minimap-panel')!;
   private readonly elSoundBtn = document.getElementById('btn-sound')!;
+
+  private readonly elInsp = document.getElementById('building-inspector')!;
+  private readonly elInspBadge = document.getElementById('insp-badge')!;
+  private readonly elInspName = document.getElementById('insp-name')!;
+  private readonly elInspAddr = document.getElementById('insp-addr')!;
+  private readonly elInspSpecs = document.getElementById('insp-specs')!;
+  private readonly elInspStoresHead = document.getElementById('insp-stores-head')!;
+  private readonly elInspStoresList = document.getElementById('insp-stores-list')!;
+  private readonly elInspClose = document.getElementById('btn-close-insp')!;
+  private readonly elInspBike = document.getElementById('btn-insp-bike')!;
+  private readonly elInspFly = document.getElementById('btn-insp-fly')!;
+  private inspectedBldIdx = -1;
   private readonly elHelpBtn = document.getElementById('btn-help')!;
   private readonly elHelpModal = document.getElementById('help-modal')!;
   private readonly elCloseHelp = document.getElementById('btn-close-help')!;
@@ -109,10 +129,14 @@ export class HudController {
     this.bindEvents();
 
     // Auto-collapse left panel on phones/narrow viewports so the 3D scene breathes
-    if (window.innerWidth <= 860) {
-      this.elLeftPanel.classList.add('collapsed');
-      this.elTogglePanel.textContent = '▸';
-    }
+    const syncCollapse = () => {
+      if (window.innerWidth <= 860) {
+        this.elLeftPanel.classList.add('collapsed');
+        this.elTogglePanel.textContent = '▸';
+      }
+    };
+    syncCollapse();
+    window.addEventListener('resize', syncCollapse);
   }
 
   private worldToMini(x: number, z: number): [number, number] {
@@ -281,6 +305,20 @@ export class HudController {
     });
 
     this.elPinsBtn.addEventListener('click', () => this.togglePins());
+    this.elSignsBtn.addEventListener('click', () => {
+      const on = this.cb.onToggleSigns();
+      this.elSignsBtn.classList.toggle('active', on);
+    });
+    this.elInspClose.addEventListener('click', () => {
+      this.hideInspector();
+      this.cb.onCloseInspector();
+    });
+    this.elInspBike.addEventListener('click', () => {
+      if (this.inspectedBldIdx >= 0) this.cb.onFocusBuilding(this.inspectedBldIdx, 'bicycle');
+    });
+    this.elInspFly.addEventListener('click', () => {
+      if (this.inspectedBldIdx >= 0) this.cb.onFocusBuilding(this.inspectedBldIdx, 'flight');
+    });
     this.elMapToggle.addEventListener('click', () => {
       const open = this.elMinimapPanel.classList.toggle('mobile-open');
       this.elMapToggle.classList.toggle('active', open);
@@ -329,9 +367,13 @@ export class HudController {
       }
       const matches: SearchItem[] = [];
       for (const it of this.searchItems) {
-        if (it.name.toLowerCase().includes(q) || (it.district && it.district.includes(q))) {
+        if (
+          it.name.toLowerCase().includes(q) ||
+          (it.district && it.district.includes(q)) ||
+          (it.kind && it.kind.toLowerCase().includes(q))
+        ) {
           matches.push(it);
-          if (matches.length >= 24) break;
+          if (matches.length >= 30) break;
         }
       }
       this.elSearchResults.classList.remove('hidden');
@@ -395,6 +437,80 @@ export class HudController {
   focusSearch() {
     this.elSearch.focus();
     this.elSearch.select();
+  }
+
+  hideInspector() {
+    this.inspectedBldIdx = -1;
+    this.elInsp.classList.add('hidden');
+  }
+
+  showBuildingInspector(
+    bIdx: number,
+    bData: BuildingFootprintData,
+    sm: StoresAndMeta,
+    storeIndices: number[]
+  ) {
+    if (bIdx < 0 || bIdx >= bData.count) {
+      this.hideInspector();
+      return;
+    }
+    this.inspectedBldIdx = bIdx;
+    const dist = bData.districtCode[bIdx];
+    const distLabel = dist === 1 ? '동작구' : dist === 2 ? '용산구' : '인접구';
+    this.elInspBadge.textContent = distLabel;
+    this.elInspBadge.className = `district-tag ${dist === 1 ? 'dj' : dist === 2 ? 'ys' : 'other'}`;
+
+    const road = sm.bRoad[bIdx] >= 0 ? sm.roads[sm.bRoad[bIdx]] : '';
+    const roadNo = sm.bRoadNo[bIdx] || '';
+    const dong = sm.bDong[bIdx] >= 0 ? sm.dongs[sm.bDong[bIdx]] : '';
+    const lot = sm.bLot[bIdx] || '';
+    const usage = sm.bUsage[bIdx] >= 0 ? sm.usages[sm.bUsage[bIdx]] : '';
+    const struct = sm.bStruct[bIdx] >= 0 ? sm.structs[sm.bStruct[bIdx]] : '';
+    const bName = sm.bName[bIdx] || (road ? `${road} ${roadNo} 건물` : `${dong || distLabel} 건물`);
+    this.elInspName.textContent = bName;
+
+    const parts: string[] = [];
+    if (road) parts.push(`${distLabel} ${road}${roadNo ? ' ' + roadNo : ''}`);
+    if (dong && lot) parts.push(`지번 ${dong} ${lot}`);
+    else if (dong) parts.push(dong);
+    this.elInspAddr.textContent = parts.join(' · ') || `${distLabel} (주소 미등록)`;
+
+    const gf = bData.groundFloors[bIdx];
+    const uf = bData.underFloors[bIdx];
+    const h = Math.max(3, Math.round(bData.topY[bIdx] - bData.baseY[bIdx] - 1.8));
+    const yr = bData.yearOffset[bIdx] > 0 ? 1900 + bData.yearOffset[bIdx] : 0;
+
+    const chips: string[] = [];
+    if (gf > 0) chips.push(`<span class="insp-chip registry">지상 ${gf}층${uf > 0 ? ` / 지하 ${uf}층` : ''}</span>`);
+    chips.push(`<span class="insp-chip">높이 약 ${h}m</span>`);
+    if (usage) chips.push(`<span class="insp-chip registry">${usage}</span>`);
+    if (struct) chips.push(`<span class="insp-chip">${struct}</span>`);
+    if (yr >= 1900) chips.push(`<span class="insp-chip">${yr}년 준공</span>`);
+    this.elInspSpecs.innerHTML = chips.join('');
+
+    // Sort stores by floor descending (upper floors -> 1F -> B1)
+    const sorted = storeIndices.slice().sort((a, b) => sm.sFloor[b] - sm.sFloor[a]);
+    this.elInspStoresHead.textContent = `입점 상호 (${sorted.length}곳)`;
+    this.elInspStoresList.innerHTML = '';
+    if (sorted.length === 0) {
+      this.elInspStoresList.innerHTML = '<div class="insp-addr">등록된 영업 상가가 없습니다.</div>';
+    } else {
+      for (const sIdx of sorted) {
+        const cat = sm.cats[sm.sCat[sIdx]] || { name: '상가', bg: '#334155', fg: '#f8fafc' };
+        const row = document.createElement('button');
+        row.type = 'button';
+        row.className = 'insp-store-row';
+        row.innerHTML = `
+          <span class="insp-fl">${formatFloorLabel(sm.sFloor[sIdx])}</span>
+          <span class="insp-sname">${sm.sName[sIdx]}</span>
+          <span class="insp-scat" style="background:${cat.bg};color:${cat.fg}">${cat.name}</span>
+        `;
+        row.addEventListener('click', () => this.cb.onFocusStore(sIdx));
+        this.elInspStoresList.appendChild(row);
+      }
+    }
+
+    this.elInsp.classList.remove('hidden');
   }
 
   togglePins() {

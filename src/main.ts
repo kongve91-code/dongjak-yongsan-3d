@@ -6,6 +6,7 @@ import {
   parseBuildingsBinary,
   SearchItem,
   SimMode,
+  StoresAndMeta,
   ThemeId,
   WeatherState,
   WorldMeta,
@@ -17,6 +18,7 @@ import { TerrainAndWater } from './world/TerrainAndWater';
 import { BuildingRenderer } from './world/BuildingRenderer';
 import { BridgesAndLandmarks } from './world/BridgesAndLandmarks';
 import { RoadAndCourseRenderer } from './world/RoadAndCourseRenderer';
+import { SignboardManager } from './world/SignboardManager';
 import { BikeAvatar } from './sim/BikeAvatar';
 import { GliderAvatar } from './sim/GliderAvatar';
 import { BicycleController } from './sim/BicycleController';
@@ -36,6 +38,9 @@ declare global {
       stepInput: (action: string, durationMs?: number) => Promise<Record<string, unknown>>;
       simulateSteps: (action: string, steps?: number, fixedDt?: number) => Record<string, unknown>;
       setCameraOffsets: (yaw: number, pitch: number) => void;
+      inspectBuilding: (bIdx: number) => Record<string, unknown>;
+      inspectNearestShopBuilding: () => Record<string, unknown>;
+      getStoreStats: () => Record<string, unknown>;
     };
   }
 }
@@ -186,13 +191,14 @@ async function boot() {
   ]);
   const terrainGrid = new Float32Array(terrainAb);
 
-  setLoading(32, '위성 항공정사영상·Overture 3D 건물·도로망 로드 중...');
+  setLoading(32, '위성 항공정사영상·Overture 3D 건물·전수 상가/건축물대장 로드 중...');
   const texLoader = new THREE.TextureLoader();
-  const [orthoTex, buildingsAb, vectors, searchItems] = await Promise.all([
+  const [orthoTex, buildingsAb, vectors, searchItems, storesMeta] = await Promise.all([
     texLoader.loadAsync(dataUrl('aerial_ortho.jpg')),
     fetch(dataUrl('buildings.bin')).then((r) => r.arrayBuffer()),
     fetch(dataUrl('world_vectors.json')).then((r) => r.json() as Promise<WorldVectors>),
     fetch(dataUrl('search_index.json')).then((r) => r.json() as Promise<SearchItem[]>),
+    fetch(dataUrl('stores_and_meta.json')).then((r) => r.json() as Promise<StoresAndMeta>),
   ]);
 
   setLoading(64, '3D 공간 해시 및 수만 동 건물 청크 생성 중...');
@@ -250,11 +256,33 @@ async function boot() {
   const bridgesAndLandmarks = new BridgesAndLandmarks(meta, vectors, sampler);
   const roadAndCourse = new RoadAndCourseRenderer(vectors, sampler);
 
+  let signboards: SignboardManager;
+  const openInspector = (bIdx: number) => {
+    if (bIdx < 0 || bIdx >= buildingData.count) {
+      buildings.highlightBuilding(-1);
+      hud.hideInspector();
+      return;
+    }
+    buildings.highlightBuilding(bIdx);
+    const sList = signboards.getStoresForBuilding(bIdx);
+    hud.showBuildingInspector(bIdx, buildingData, storesMeta, sList);
+  };
+
+  signboards = new SignboardManager(storesMeta, isMobileLike, (bIdx, sIdx) => {
+    if (bIdx >= 0) {
+      openInspector(bIdx);
+    } else {
+      const [lat, lon] = worldToLatLon(meta, storesMeta.sX[sIdx], storesMeta.sZ[sIdx]);
+      teleportTo(lat, lon, 'bicycle');
+    }
+  });
+
   scene.add(
     terrainAndWater.group,
     buildings.group,
     bridgesAndLandmarks.group,
-    roadAndCourse.group
+    roadAndCourse.group,
+    signboards.group
   );
 
   // Avatars & Controllers
@@ -291,17 +319,23 @@ async function boot() {
   flightCtrl.place(sx, 145, sz + 180, startHeading, sampler);
   if (activeCourse) roadAndCourse.setCourse(activeCourse);
 
-  // Camera drag offsets (per-pointerId tracking so multi-touch joystick + look works simultaneously!)
+  // Camera drag offsets + click/tap building picking (distinguishes drag vs tap < 7px!)
   let lookPointerId: number | null = null;
+  let downPtrX = 0;
+  let downPtrY = 0;
   let lastPtrX = 0;
   let lastPtrY = 0;
   let camYawOffset = 0;
   let camPitchOffset = 0;
+  const raycaster = new THREE.Raycaster();
+  const ndcPtr = new THREE.Vector2();
 
   const domCanvas = renderer.domElement;
   domCanvas.addEventListener('pointerdown', (e) => {
     if (lookPointerId !== null) return;
     lookPointerId = e.pointerId;
+    downPtrX = e.clientX;
+    downPtrY = e.clientY;
     lastPtrX = e.clientX;
     lastPtrY = e.clientY;
     sound.unlock();
@@ -316,7 +350,17 @@ async function boot() {
     camPitchOffset = Math.max(-0.55, Math.min(0.85, camPitchOffset + dy * 0.005));
   });
   const endLook = (e: PointerEvent) => {
-    if (e.pointerId === lookPointerId) lookPointerId = null;
+    if (e.pointerId !== lookPointerId) return;
+    const movedPx = Math.hypot(e.clientX - downPtrX, e.clientY - downPtrY);
+    lookPointerId = null;
+    if (movedPx < 7) {
+      const rect = domCanvas.getBoundingClientRect();
+      ndcPtr.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+      ndcPtr.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+      raycaster.setFromCamera(ndcPtr, camera);
+      const picked = buildings.pickBuilding(raycaster);
+      openInspector(picked);
+    }
   };
   window.addEventListener('pointerup', endLook);
   window.addEventListener('pointercancel', endLook);
@@ -372,6 +416,7 @@ async function boot() {
     buildings.applyTheme(theme);
     bridgesAndLandmarks.applyTheme(theme);
     roadAndCourse.applyTheme(theme);
+    signboards.applyTheme(theme);
     bikeAvatar.setNightMode(theme === 'night', theme === 'sunset');
     hud.setActiveTheme(theme);
   };
@@ -467,6 +512,34 @@ async function boot() {
       const next = !sound.isEnabled();
       sound.setEnabled(next);
       return next;
+    },
+    onToggleSigns: () => {
+      const next = !signboards.isEnabled();
+      signboards.setEnabled(next);
+      return next;
+    },
+    onFocusBuilding: (bIdx, mode) => {
+      const c = buildings.getBuildingCenter(bIdx);
+      if (!c) return;
+      const [lat, lon] = worldToLatLon(meta, c.x, c.z + c.radius + 14);
+      teleportTo(lat, lon, mode, 0, mode === 'flight' ? c.y + 42 : undefined);
+      openInspector(bIdx);
+    },
+    onFocusStore: (sIdx) => {
+      const sx = storesMeta.sX[sIdx];
+      const sz = storesMeta.sZ[sIdx];
+      const yawRad = (storesMeta.sYaw[sIdx] * Math.PI) / 180;
+      // Stand right in front of the signboard facing it!
+      const standX = sx + Math.sin(yawRad) * 14;
+      const standZ = sz - Math.cos(yawRad) * 14;
+      const faceDeg = (((yawRad + Math.PI) * 180) / Math.PI + 360) % 360;
+      const [lat, lon] = worldToLatLon(meta, standX, standZ);
+      teleportTo(lat, lon, 'bicycle', faceDeg);
+      const bi = storesMeta.sBld[sIdx];
+      if (bi >= 0) openInspector(bi);
+    },
+    onCloseInspector: () => {
+      buildings.highlightBuilding(-1);
     },
   });
 
@@ -621,6 +694,49 @@ async function boot() {
       return getState();
     },
     simulateSteps: () => getState(),
+    inspectBuilding: (bIdx: number) => {
+      openInspector(bIdx);
+      return {
+        bIdx,
+        name: storesMeta.bName[bIdx] || '',
+        road: storesMeta.bRoad[bIdx] >= 0 ? storesMeta.roads[storesMeta.bRoad[bIdx]] : '',
+        roadNo: storesMeta.bRoadNo[bIdx] || '',
+        floors: buildingData.groundFloors[bIdx],
+        usage: storesMeta.bUsage[bIdx] >= 0 ? storesMeta.usages[storesMeta.bUsage[bIdx]] : '',
+        storeCount: signboards.getStoresForBuilding(bIdx).length,
+      };
+    },
+    inspectNearestShopBuilding: () => {
+      const px = simMode === 'bicycle' ? bikeCtrl.x : flightCtrl.x;
+      const pz = simMode === 'bicycle' ? bikeCtrl.z : flightCtrl.z;
+      let bestSi = -1, bestD2 = Infinity;
+      for (let i = 0; i < storesMeta.sName.length; i++) {
+        if (storesMeta.sBld[i] < 0) continue;
+        const d2 = (storesMeta.sX[i] - px) ** 2 + (storesMeta.sZ[i] - pz) ** 2;
+        if (d2 < bestD2) { bestD2 = d2; bestSi = i; }
+      }
+      if (bestSi < 0) return { found: false };
+      const bi = storesMeta.sBld[bestSi];
+      openInspector(bi);
+      return {
+        found: true,
+        bIdx: bi,
+        storeName: storesMeta.sName[bestSi],
+        distM: Number(Math.sqrt(bestD2).toFixed(1)),
+        bldName: storesMeta.bName[bi] || '',
+        road: storesMeta.bRoad[bi] >= 0 ? storesMeta.roads[storesMeta.bRoad[bi]] : '',
+        roadNo: storesMeta.bRoadNo[bi] || '',
+        floors: buildingData.groundFloors[bi],
+        usage: storesMeta.bUsage[bi] >= 0 ? storesMeta.usages[storesMeta.bUsage[bi]] : '',
+        bldStores: signboards.getStoresForBuilding(bi).length,
+      };
+    },
+    getStoreStats: () => ({
+      totalStores: storesMeta.sName.length,
+      visibleSigns: signboards.getVisibleSignCount(),
+      registryMatched: meta.stats.registryMatchedCount ?? 0,
+      searchIndexCount: searchItems.length,
+    }),
   };
 
   // Main Animation Loop
@@ -821,6 +937,14 @@ async function boot() {
     terrainAndWater.update(elapsed);
     bridgesAndLandmarks.update(dt, elapsed);
     roadAndCourse.update(elapsed);
+    signboards.update(
+      elapsed,
+      simMode === 'bicycle' ? bikeCtrl.x : flightCtrl.x,
+      simMode === 'bicycle' ? bikeCtrl.y : flightCtrl.y,
+      simMode === 'bicycle' ? bikeCtrl.z : flightCtrl.z,
+      camera,
+      simMode === 'flight'
+    );
 
     if (doRender) {
       renderer.render(scene, camera);

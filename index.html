@@ -16,6 +16,7 @@
   <body>
     <div id="canvas-root"></div>
     <div id="pin-layer" aria-hidden="true"></div>
+    <div id="store-label-layer"></div>
 
     <div id="loading-overlay">
       <div class="loading-card">
@@ -75,6 +76,7 @@
             <button class="theme-btn" data-theme="sunset" type="button" title="3: 한강 노을">노을</button>
             <button class="theme-btn" data-theme="night" type="button" title="4: 서울 야경">야경</button>
           </div>
+          <button id="btn-signs" class="icon-btn active" type="button" title="3D 한글 상호 간판 토글">간판</button>
           <button id="btn-map-toggle" class="icon-btn mobile-only-btn" type="button" title="미니맵 보기">맵</button>
           <button id="btn-pins" class="icon-btn active" type="button" title="랜드마크 핀 토글 (L)">핀</button>
           <button id="btn-sound" class="icon-btn active" type="button" title="사운드 켜기/끄기">소리</button>
@@ -158,6 +160,25 @@
         <div id="elev-profile-wrap">
           <canvas id="elev-canvas" width="236" height="54"></canvas>
         </div>
+      </div>
+
+      <!-- 건물·입점상호 상세 인스펙터 카드 (건물 클릭/탭 시 표시) -->
+      <div id="building-inspector" class="hidden" role="region" aria-label="건물 상세 정보">
+        <div class="insp-head">
+          <div class="insp-title-wrap">
+            <span id="insp-badge" class="district-tag dj">동작구</span>
+            <h3 id="insp-name">건물명</h3>
+          </div>
+          <button id="btn-close-insp" type="button" title="닫기">×</button>
+        </div>
+        <div id="insp-addr" class="insp-addr">도로명주소</div>
+        <div id="insp-specs" class="insp-specs"></div>
+        <div class="insp-actions">
+          <button id="btn-insp-bike" class="insp-act-btn" type="button">🚲 건물 앞으로</button>
+          <button id="btn-insp-fly" class="insp-act-btn fly" type="button">🪽 상공 관찰</button>
+        </div>
+        <div id="insp-stores-head" class="insp-stores-head">입점 상호 (0)</div>
+        <div id="insp-stores-list" class="insp-stores-list"></div>
       </div>
 
       <!-- 모바일 멀티터치 조이스틱 & 액션 패드 -->

@@ -28,6 +28,8 @@ export interface WorldMeta {
   stats: {
     buildingCount: number;
     buildingVertices: number;
+    registryMatchedCount?: number;
+    storeCount?: number;
     bridgeCount: number;
     cyclewayCount: number;
     roadCount: number;
@@ -129,6 +131,7 @@ export interface WeatherState {
 }
 
 export interface BuildingFootprintData {
+  version: number;
   count: number;
   baseY: Float32Array;
   topY: Float32Array;
@@ -136,8 +139,44 @@ export interface BuildingFootprintData {
   vCount: Uint16Array;
   styleType: Uint8Array;
   districtCode: Uint8Array;
+  groundFloors: Uint8Array;
+  underFloors: Uint8Array;
+  roofType: Uint8Array;
+  yearOffset: Uint8Array; // year - 1900 (0 = unknown)
   seed: Float32Array;
   vertices: Float32Array; // [x, z, x, z, ...]
+}
+
+export interface StoreCatDef {
+  name: string;
+  bg: string;
+  fg: string;
+}
+
+export interface StoresAndMeta {
+  // String dictionaries for compact gzip transfer
+  roads: string[];
+  dongs: string[];
+  usages: string[];
+  structs: string[];
+  cats: StoreCatDef[];
+  // Per-building attributes (indexed by bIdx; sparse or full arrays)
+  bName: string[];
+  bRoad: number[]; // index into roads (-1 = none)
+  bRoadNo: string[];
+  bDong: number[]; // index into dongs (-1 = none)
+  bLot: string[];
+  bUsage: number[]; // index into usages (-1 = none)
+  bStruct: number[]; // index into structs (-1 = none)
+  // Full store inventory
+  sName: string[];
+  sCat: number[]; // index into cats
+  sX: number[];
+  sY: number[];
+  sZ: number[];
+  sYaw: number[]; // outward wall normal azimuth in integer degrees
+  sFloor: number[]; // negative = underground (e.g. -1 = B1), 0 = unknown/1F, 1..N
+  sBld: number[]; // owning building index (-1 if unmatched)
 }
 
 export interface SurfaceSample {
@@ -163,7 +202,7 @@ export const QUICK_PRESETS: PresetSpot[] = [
   { id: 'heukseok', label: '흑석·중앙대', lat: 37.5068, lon: 126.9586, defaultMode: 'bicycle', headingDeg: 55 },
   { id: 'sadang', label: '사당·이수역', lat: 37.4864, lon: 126.9822, defaultMode: 'bicycle', headingDeg: 0 },
   { id: 'boramae', label: '보라매공원', lat: 37.4935, lon: 126.9195, defaultMode: 'flight', headingDeg: 55 },
-  { id: 'hangang_br', label: '한강대교·노들섬', lat: 37.5155, lon: 126.9575, defaultMode: 'bicycle', headingDeg: 22 },
+  { id: 'hangang_br', label: '한강대교·노들섬', lat: 37.5155, lon: 126.9575, defaultMode: 'bicycle', headingDeg: 19.4 },
   { id: 'dongjak_br', label: '동작대교·현충원', lat: 37.5065, lon: 126.9811, defaultMode: 'bicycle', headingDeg: 6 },
   { id: 'ichon', label: '이촌한강공원', lat: 37.5186, lon: 126.9722, defaultMode: 'bicycle', headingDeg: 270 },
   { id: 'jamsu', label: '잠수교·서빙고', lat: 37.5158, lon: 126.9946, defaultMode: 'bicycle', headingDeg: 335 },
@@ -194,6 +233,12 @@ export function headingToCompass(headingRad: number): string {
   return `${dirs[idx]} ${String(Math.round(deg)).padStart(3, '0')}°`;
 }
 
+export function formatFloorLabel(floor: number): string {
+  if (floor < 0) return `B${Math.abs(floor)}`;
+  if (floor === 0) return '1F';
+  return `${floor}F`;
+}
+
 export function parseBuildingsBinary(ab: ArrayBuffer): BuildingFootprintData {
   const dv = new DataView(ab);
   const magic =
@@ -201,6 +246,7 @@ export function parseBuildingsBinary(ab: ArrayBuffer): BuildingFootprintData {
   if (magic !== 'DY3B') {
     throw new Error(`Invalid buildings.bin magic: ${magic}`);
   }
+  const version = dv.getUint32(4, true);
   const count = dv.getUint32(8, true);
   const vertexCount = dv.getUint32(12, true);
   const baseY = new Float32Array(count);
@@ -210,7 +256,12 @@ export function parseBuildingsBinary(ab: ArrayBuffer): BuildingFootprintData {
   const districtCode = new Uint8Array(count);
   const vStart = new Uint32Array(count);
   const seed = new Float32Array(count);
+  const groundFloors = new Uint8Array(count);
+  const underFloors = new Uint8Array(count);
+  const roofType = new Uint8Array(count);
+  const yearOffset = new Uint8Array(count);
 
+  const stride = version >= 2 ? 28 : 24;
   let off = 16;
   for (let i = 0; i < count; i++) {
     baseY[i] = dv.getFloat32(off, true);
@@ -220,8 +271,29 @@ export function parseBuildingsBinary(ab: ArrayBuffer): BuildingFootprintData {
     districtCode[i] = dv.getUint8(off + 11);
     vStart[i] = dv.getUint32(off + 12, true);
     seed[i] = dv.getFloat32(off + 16, true);
-    off += 24;
+    if (version >= 2) {
+      groundFloors[i] = dv.getUint8(off + 20);
+      underFloors[i] = dv.getUint8(off + 21);
+      roofType[i] = dv.getUint8(off + 22);
+      yearOffset[i] = dv.getUint8(off + 23);
+    }
+    off += stride;
   }
   const vertices = new Float32Array(ab, off, vertexCount * 2);
-  return { count, baseY, topY, vStart, vCount, styleType, districtCode, seed, vertices };
+  return {
+    version,
+    count,
+    baseY,
+    topY,
+    vStart,
+    vCount,
+    styleType,
+    districtCode,
+    groundFloors,
+    underFloors,
+    roofType,
+    yearOffset,
+    seed,
+    vertices,
+  };
 }

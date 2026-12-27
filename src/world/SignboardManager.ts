@@ -1,0 +1,424 @@
+import * as THREE from 'three';
+import { formatFloorLabel, StoresAndMeta, ThemeId } from './constants';
+
+const ATLAS_COLS = 8;
+const ATLAS_ROWS = 32; // 256 signboard slots in one 2048x2048 texture!
+const SLOT_W = 256;
+const SLOT_H = 64;
+const CELL_SIZE = 45;
+
+function getBrandStyle(name: string, fallbackBg: string, fallbackFg: string): { bg: string; fg: string; badge?: string } {
+  if (/^CU\b|씨유/i.test(name)) return { bg: '#652c91', fg: '#b8e900', badge: '24' };
+  if (/GS25|지에스25/i.test(name)) return { bg: '#0070ba', fg: '#ffffff', badge: '24' };
+  if (/세븐일레븐|7-ELEVEN/i.test(name)) return { bg: '#008163', fg: '#ffeed9', badge: '24' };
+  if (/이마트24/i.test(name)) return { bg: '#f5b400', fg: '#1e293b', badge: '24' };
+  if (/스타벅스|STARBUCKS/i.test(name)) return { bg: '#006241', fg: '#f8fafc', badge: '★' };
+  if (/메가엠지씨|메가커피|컴포즈커피|더벤티/i.test(name)) return { bg: '#facc15', fg: '#111827', badge: '☕' };
+  if (/빽다방/i.test(name)) return { bg: '#023e8a', fg: '#fde047', badge: '☕' };
+  if (/이디야/i.test(name)) return { bg: '#1d4ed8', fg: '#ffffff', badge: '☕' };
+  if (/투썸플레이스|할리스/i.test(name)) return { bg: '#b91c1c', fg: '#ffffff', badge: '☕' };
+  if (/약국/.test(name)) return { bg: '#059669', fg: '#ffffff', badge: '약' };
+  if (/치과|의원|병원|한의원|내과|소아과|이비인후과|피부과|안과|정형외과/.test(name)) {
+    return { bg: '#0284c7', fg: '#f0f9ff', badge: '+' };
+  }
+  if (/파리바게뜨|뚜레쥬르/.test(name)) return { bg: '#1e3a8a', fg: '#fef08a', badge: '빵' };
+  if (/올리브영/.test(name)) return { bg: '#84cc16', fg: '#14532d' };
+  if (/다이소/.test(name)) return { bg: '#dc2626', fg: '#ffffff' };
+  if (/국민은행|신한은행|우리은행|하나은행|농협/.test(name)) return { bg: '#1e40af', fg: '#f8fafc' };
+  if (/부동산|공인중개/.test(name)) return { bg: '#0f766e', fg: '#fefce8' };
+  return { bg: fallbackBg, fg: fallbackFg };
+}
+
+export class SignboardManager {
+  readonly group = new THREE.Group();
+  private readonly data: StoresAndMeta;
+  private readonly spatialGrid = new Map<string, number[]>();
+  private readonly bldToStores = new Map<number, number[]>();
+
+  private readonly maxQuads: number;
+  private readonly mesh: THREE.Mesh;
+  private readonly posAttr: THREE.BufferAttribute;
+  private readonly uvAttr: THREE.BufferAttribute;
+  private readonly geom: THREE.BufferGeometry;
+  private readonly mat: THREE.MeshBasicMaterial;
+
+  private readonly atlasCanvas: HTMLCanvasElement;
+  private readonly atlasCtx: CanvasRenderingContext2D;
+  private readonly atlasTex: THREE.CanvasTexture;
+
+  // Slot allocator: storeIdx -> slotIdx, slotIdx -> storeIdx
+  private readonly storeToSlot = new Map<number, number>();
+  private readonly slotToStore = new Int32Array(ATLAS_COLS * ATLAS_ROWS).fill(-1);
+  private readonly slotLastUsed = new Int32Array(ATLAS_COLS * ATLAS_ROWS);
+  private frameTick = 0;
+
+  private enabled = true;
+  private lastRefreshX = Infinity;
+  private lastRefreshY = Infinity;
+  private lastRefreshZ = Infinity;
+  private lastRefreshTime = -10;
+  private visibleCount = 0;
+
+  // Floating micro-labels (DOM overlay) for the closest ~8 shops ahead of player
+  private readonly labelLayer: HTMLElement;
+  private readonly labelEls: { el: HTMLElement; storeIdx: number }[] = [];
+  private readonly onSelectStoreBuilding: (bIdx: number, sIdx: number) => void;
+
+  constructor(
+    data: StoresAndMeta,
+    isMobile: boolean,
+    onSelectStoreBuilding: (bIdx: number, sIdx: number) => void
+  ) {
+    this.data = data;
+    this.maxQuads = isMobile ? 90 : 168;
+    this.onSelectStoreBuilding = onSelectStoreBuilding;
+
+    // Index all 40k-60k stores into 45m spatial hash AND bIdx -> store[] map
+    const count = data.sName.length;
+    for (let i = 0; i < count; i++) {
+      const gx = Math.floor(data.sX[i] / CELL_SIZE);
+      const gz = Math.floor(data.sZ[i] / CELL_SIZE);
+      const key = `${gx}_${gz}`;
+      let arr = this.spatialGrid.get(key);
+      if (!arr) { arr = []; this.spatialGrid.set(key, arr); }
+      arr.push(i);
+
+      const bi = data.sBld[i];
+      if (bi >= 0) {
+        let barr = this.bldToStores.get(bi);
+        if (!barr) { barr = []; this.bldToStores.set(bi, barr); }
+        barr.push(i);
+      }
+    }
+
+    // Create 2048x2048 dynamic canvas texture atlas
+    this.atlasCanvas = document.createElement('canvas');
+    this.atlasCanvas.width = ATLAS_COLS * SLOT_W;
+    this.atlasCanvas.height = ATLAS_ROWS * SLOT_H;
+    this.atlasCtx = this.atlasCanvas.getContext('2d')!;
+    this.atlasCtx.fillStyle = '#0f172a';
+    this.atlasCtx.fillRect(0, 0, this.atlasCanvas.width, this.atlasCanvas.height);
+
+    this.atlasTex = new THREE.CanvasTexture(this.atlasCanvas);
+    this.atlasTex.colorSpace = THREE.SRGBColorSpace;
+    this.atlasTex.minFilter = THREE.LinearFilter;
+    this.atlasTex.magFilter = THREE.LinearFilter;
+    this.atlasTex.flipY = false;
+
+    // Single dynamic mesh for ALL visible 3D signboards (1 draw call!)
+    const posArr = new Float32Array(this.maxQuads * 6 * 3);
+    const uvArr = new Float32Array(this.maxQuads * 6 * 2);
+    this.posAttr = new THREE.BufferAttribute(posArr, 3);
+    this.posAttr.setUsage(THREE.DynamicDrawUsage);
+    this.uvAttr = new THREE.BufferAttribute(uvArr, 2);
+    this.uvAttr.setUsage(THREE.DynamicDrawUsage);
+
+    this.geom = new THREE.BufferGeometry();
+    this.geom.setAttribute('position', this.posAttr);
+    this.geom.setAttribute('uv', this.uvAttr);
+    this.geom.setDrawRange(0, 0);
+
+    this.mat = new THREE.MeshBasicMaterial({
+      map: this.atlasTex,
+      side: THREE.FrontSide,
+      transparent: false,
+    });
+    this.mesh = new THREE.Mesh(this.geom, this.mat);
+    this.mesh.frustumCulled = false;
+    this.group.add(this.mesh);
+
+    // Floating micro-labels DOM container
+    this.labelLayer = document.getElementById('store-label-layer')!;
+    for (let i = 0; i < 8; i++) {
+      const el = document.createElement('button');
+      el.type = 'button';
+      el.className = 'store-micro-label hidden';
+      const entry = { el, storeIdx: -1 };
+      el.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (entry.storeIdx >= 0) {
+          this.onSelectStoreBuilding(this.data.sBld[entry.storeIdx], entry.storeIdx);
+        }
+      });
+      this.labelLayer.appendChild(el);
+      this.labelEls.push(entry);
+    }
+  }
+
+  getStoresForBuilding(bIdx: number): number[] {
+    return this.bldToStores.get(bIdx) || [];
+  }
+
+  setEnabled(on: boolean) {
+    this.enabled = on;
+    this.mesh.visible = on;
+    this.labelLayer.style.display = on ? 'block' : 'none';
+    if (!on) this.geom.setDrawRange(0, 0);
+  }
+
+  isEnabled(): boolean {
+    return this.enabled;
+  }
+
+  applyTheme(theme: ThemeId) {
+    // At night, signboards glow brightly like authentic Seoul neon streets!
+    if (theme === 'night') {
+      this.mat.color.setHex(0xffffff);
+    } else if (theme === 'sunset') {
+      this.mat.color.setHex(0xfff1dc);
+    } else {
+      this.mat.color.setHex(0xf4f6f9);
+    }
+  }
+
+  private drawSignSlot(slotIdx: number, storeIdx: number) {
+    const col = slotIdx % ATLAS_COLS;
+    const row = Math.floor(slotIdx / ATLAS_COLS);
+    const ox = col * SLOT_W;
+    const oy = row * SLOT_H;
+    const ctx = this.atlasCtx;
+
+    const rawName = this.data.sName[storeIdx];
+    const cat = this.data.cats[this.data.sCat[storeIdx]] || { name: '상가', bg: '#1e293b', fg: '#f8fafc' };
+    const st = getBrandStyle(rawName, cat.bg, cat.fg);
+    const fl = formatFloorLabel(this.data.sFloor[storeIdx]);
+
+    // Crisp Korean commercial signboard frame
+    ctx.fillStyle = st.bg;
+    ctx.fillRect(ox, oy, SLOT_W, SLOT_H);
+
+    // Inner border
+    ctx.strokeStyle = 'rgba(255,255,255,0.45)';
+    ctx.lineWidth = 3;
+    ctx.strokeRect(ox + 2, oy + 2, SLOT_W - 4, SLOT_H - 4);
+
+    // Left floor/icon badge
+    const badgeW = st.badge ? 46 : 38;
+    ctx.fillStyle = 'rgba(0,0,0,0.32)';
+    ctx.fillRect(ox + 5, oy + 5, badgeW, SLOT_H - 10);
+    ctx.fillStyle = st.fg;
+    ctx.font = 'bold 20px "Pretendard", "Malgun Gothic", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(st.badge || fl, ox + 5 + badgeW * 0.5, oy + SLOT_H * 0.5 + 1);
+
+    // Store name (auto-fit font size so Korean text is razor sharp!)
+    const maxTextW = SLOT_W - badgeW - 22;
+    const dispName = rawName.length > 13 ? rawName.slice(0, 12) + '…' : rawName;
+    let fontSize = 27;
+    ctx.font = `800 ${fontSize}px "Pretendard", "Malgun Gothic", sans-serif`;
+    while (fontSize > 16 && ctx.measureText(dispName).width > maxTextW) {
+      fontSize -= 2;
+      ctx.font = `800 ${fontSize}px "Pretendard", "Malgun Gothic", sans-serif`;
+    }
+    ctx.fillStyle = st.fg;
+    ctx.textAlign = 'left';
+    ctx.fillText(dispName, ox + badgeW + 13, oy + (st.badge ? SLOT_H * 0.44 : SLOT_H * 0.52));
+
+    if (st.badge) {
+      ctx.font = 'bold 12px sans-serif';
+      ctx.fillStyle = 'rgba(255,255,255,0.82)';
+      ctx.fillText(`${fl} · ${cat.name}`, ox + badgeW + 13, oy + SLOT_H - 12);
+    }
+  }
+
+  private ensureSlot(storeIdx: number): { slot: number; dirty: boolean } {
+    const existing = this.storeToSlot.get(storeIdx);
+    if (existing !== undefined) {
+      this.slotLastUsed[existing] = this.frameTick;
+      return { slot: existing, dirty: false };
+    }
+    // Evict least-recently-used slot
+    const totalSlots = ATLAS_COLS * ATLAS_ROWS;
+    let bestSlot = 0;
+    let bestTick = Infinity;
+    for (let s = 0; s < totalSlots; s++) {
+      if (this.slotToStore[s] === -1) {
+        bestSlot = s;
+        break;
+      }
+      if (this.slotLastUsed[s] < bestTick) {
+        bestTick = this.slotLastUsed[s];
+        bestSlot = s;
+      }
+    }
+    const oldStore = this.slotToStore[bestSlot];
+    if (oldStore >= 0) this.storeToSlot.delete(oldStore);
+    this.slotToStore[bestSlot] = storeIdx;
+    this.storeToSlot.set(storeIdx, bestSlot);
+    this.slotLastUsed[bestSlot] = this.frameTick;
+    this.drawSignSlot(bestSlot, storeIdx);
+    return { slot: bestSlot, dirty: true };
+  }
+
+  update(
+    elapsedSec: number,
+    px: number,
+    py: number,
+    pz: number,
+    camera: THREE.PerspectiveCamera,
+    isFlight: boolean
+  ) {
+    if (!this.enabled) return;
+
+    const moved = Math.hypot(px - this.lastRefreshX, pz - this.lastRefreshZ, (py - this.lastRefreshY) * 0.5);
+    const radius = isFlight ? 145 : 98;
+    const hideHigh = isFlight && py > 210;
+
+    if (hideHigh) {
+      this.geom.setDrawRange(0, 0);
+      this.labelEls.forEach((l) => l.el.classList.add('hidden'));
+      return;
+    }
+
+    if (moved > 8 || elapsedSec - this.lastRefreshTime > 0.35) {
+      this.lastRefreshX = px;
+      this.lastRefreshY = py;
+      this.lastRefreshZ = pz;
+      this.lastRefreshTime = elapsedSec;
+      this.frameTick++;
+
+      const gx0 = Math.floor((px - radius) / CELL_SIZE);
+      const gx1 = Math.floor((px + radius) / CELL_SIZE);
+      const gz0 = Math.floor((pz - radius) / CELL_SIZE);
+      const gz1 = Math.floor((pz + radius) / CELL_SIZE);
+      const r2 = radius * radius;
+      const candidates: { idx: number; d2: number }[] = [];
+
+      for (let gz = gz0; gz <= gz1; gz++) {
+        for (let gx = gx0; gx <= gx1; gx++) {
+          const arr = this.spatialGrid.get(`${gx}_${gz}`);
+          if (!arr) continue;
+          for (let i = 0; i < arr.length; i++) {
+            const idx = arr[i];
+            const dx = this.data.sX[idx] - px;
+            const dz = this.data.sZ[idx] - pz;
+            const d2 = dx * dx + dz * dz;
+            if (d2 <= r2) candidates.push({ idx, d2 });
+          }
+        }
+      }
+      candidates.sort((a, b) => a.d2 - b.d2);
+      const pickN = Math.min(this.maxQuads, candidates.length);
+      this.visibleCount = pickN;
+
+      const posArr = this.posAttr.array as Float32Array;
+      const uvArr = this.uvAttr.array as Float32Array;
+      let atlasDirty = false;
+      const signW = 3.0;
+      const signH = 0.78;
+
+      for (let q = 0; q < pickN; q++) {
+        const sIdx = candidates[q].idx;
+        const { slot, dirty } = this.ensureSlot(sIdx);
+        if (dirty) atlasDirty = true;
+
+        const sx = this.data.sX[sIdx];
+        const sy = this.data.sY[sIdx];
+        const sz = this.data.sZ[sIdx];
+        const yawRad = (this.data.sYaw[sIdx] * Math.PI) / 180;
+        // Outward normal is (sin(yaw), 0, -cos(yaw)); viewer-right when looking at front is (-cos(yaw), 0, -sin(yaw))
+        const rx = -Math.cos(yawRad) * (signW * 0.5);
+        const rz = -Math.sin(yawRad) * (signW * 0.5);
+        const y0 = sy - signH * 0.5;
+        const y1 = sy + signH * 0.5;
+
+        const pOff = q * 18;
+        // Quad BL, BR, TR, BL, TR, TL
+        posArr[pOff] = sx - rx; posArr[pOff + 1] = y0; posArr[pOff + 2] = sz - rz;
+        posArr[pOff + 3] = sx + rx; posArr[pOff + 4] = y0; posArr[pOff + 5] = sz + rz;
+        posArr[pOff + 6] = sx + rx; posArr[pOff + 7] = y1; posArr[pOff + 8] = sz + rz;
+        posArr[pOff + 9] = sx - rx; posArr[pOff + 10] = y0; posArr[pOff + 11] = sz - rz;
+        posArr[pOff + 12] = sx + rx; posArr[pOff + 13] = y1; posArr[pOff + 14] = sz + rz;
+        posArr[pOff + 15] = sx - rx; posArr[pOff + 16] = y1; posArr[pOff + 17] = sz - rz;
+
+        const col = slot % ATLAS_COLS;
+        const row = Math.floor(slot / ATLAS_COLS);
+        const u0 = (col * SLOT_W + 1) / this.atlasCanvas.width;
+        const u1 = ((col + 1) * SLOT_W - 1) / this.atlasCanvas.width;
+        const v0 = (row * SLOT_H + 1) / this.atlasCanvas.height;
+        const v1 = ((row + 1) * SLOT_H - 1) / this.atlasCanvas.height;
+
+        const uOff = q * 12;
+        uvArr[uOff] = u0; uvArr[uOff + 1] = v1;
+        uvArr[uOff + 2] = u1; uvArr[uOff + 3] = v1;
+        uvArr[uOff + 4] = u1; uvArr[uOff + 5] = v0;
+        uvArr[uOff + 6] = u0; uvArr[uOff + 7] = v1;
+        uvArr[uOff + 8] = u1; uvArr[uOff + 9] = v0;
+        uvArr[uOff + 10] = u0; uvArr[uOff + 11] = v0;
+      }
+
+      this.posAttr.needsUpdate = true;
+      this.uvAttr.needsUpdate = true;
+      this.geom.setDrawRange(0, pickN * 6);
+      if (atlasDirty) this.atlasTex.needsUpdate = true;
+    }
+
+    // Update closest non-overlapping floating micro-labels (for crystal-clear reading while riding!)
+    this.updateMicroLabels(px, pz, camera);
+  }
+
+  private updateMicroLabels(px: number, pz: number, camera: THREE.PerspectiveCamera) {
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const proj = new THREE.Vector3();
+    const placed: [number, number, number, number][] = [];
+
+    const maxDist = 68;
+    const gx0 = Math.floor((px - maxDist) / CELL_SIZE);
+    const gx1 = Math.floor((px + maxDist) / CELL_SIZE);
+    const gz0 = Math.floor((pz - maxDist) / CELL_SIZE);
+    const gz1 = Math.floor((pz + maxDist) / CELL_SIZE);
+    const nearby: { idx: number; d: number }[] = [];
+    for (let gz = gz0; gz <= gz1; gz++) {
+      for (let gx = gx0; gx <= gx1; gx++) {
+        const arr = this.spatialGrid.get(`${gx}_${gz}`);
+        if (!arr) continue;
+        for (let i = 0; i < arr.length; i++) {
+          const idx = arr[i];
+          const d = Math.hypot(this.data.sX[idx] - px, this.data.sZ[idx] - pz);
+          if (d >= 10 && d <= maxDist) nearby.push({ idx, d });
+        }
+      }
+    }
+    nearby.sort((a, b) => a.d - b.d);
+
+    let used = 0;
+    for (let i = 0; i < nearby.length && used < this.labelEls.length; i++) {
+      const sIdx = nearby[i].idx;
+      proj.set(this.data.sX[sIdx], this.data.sY[sIdx] + 1.0, this.data.sZ[sIdx]);
+      proj.project(camera);
+      if (proj.z < -1 || proj.z > 1) continue;
+      const sx = (proj.x * 0.5 + 0.5) * vw;
+      const sy = (-proj.y * 0.5 + 0.5) * vh;
+      if (sx < 80 || sx > vw - 80 || sy < 72 || sy > vh - 120) continue;
+
+      const boxW = 128, boxH = 26;
+      const x0 = sx - boxW * 0.5, x1 = sx + boxW * 0.5;
+      const y0 = sy - boxH, y1 = sy;
+      let overlaps = false;
+      for (const [ox0, oy0, ox1, oy1] of placed) {
+        if (x0 < ox1 && x1 > ox0 && y0 < oy1 && y1 > oy0) { overlaps = true; break; }
+      }
+      if (overlaps) continue;
+      placed.push([x0, y0, x1, y1]);
+
+      const entry = this.labelEls[used++];
+      entry.storeIdx = sIdx;
+      const fl = formatFloorLabel(this.data.sFloor[sIdx]);
+      const nm = this.data.sName[sIdx];
+      entry.el.textContent = `${fl} ${nm.length > 10 ? nm.slice(0, 10) + '…' : nm}`;
+      entry.el.style.left = `${sx}px`;
+      entry.el.style.top = `${sy}px`;
+      entry.el.classList.remove('hidden');
+    }
+
+    for (let i = used; i < this.labelEls.length; i++) {
+      this.labelEls[i].el.classList.add('hidden');
+    }
+  }
+
+  getVisibleSignCount(): number {
+    return this.visibleCount;
+  }
+}
