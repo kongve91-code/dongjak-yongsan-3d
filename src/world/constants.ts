@@ -1,0 +1,227 @@
+export type SimMode = 'bicycle' | 'flight';
+export type FlightSubMode = 'glider' | 'drone';
+export type BikeCameraMode = 'chase' | 'cockpit';
+export type ThemeId = 'aerial' | 'twin' | 'sunset' | 'night';
+
+export interface WorldMeta {
+  version: string;
+  generatedAt: string;
+  originLat: number;
+  originLon: number;
+  minLat: number;
+  maxLat: number;
+  minLon: number;
+  maxLon: number;
+  metersPerDegLat: number;
+  metersPerDegLon: number;
+  minX: number;
+  maxX: number;
+  minZ: number;
+  maxZ: number;
+  worldWidth: number;
+  worldDepth: number;
+  terrainW: number;
+  terrainH: number;
+  orthoW: number;
+  orthoH: number;
+  waterLevel: number;
+  stats: {
+    buildingCount: number;
+    buildingVertices: number;
+    bridgeCount: number;
+    cyclewayCount: number;
+    roadCount: number;
+    stationCount: number;
+    bikeRentalCount: number;
+    searchIndexCount: number;
+  };
+  sources: string[];
+}
+
+export interface BridgeDef {
+  id: string;
+  name: string;
+  style: 'arch_hangang' | 'arch_dongjak' | 'jamsu' | 'banpo' | 'girder' | 'rail_truss' | 'ramp';
+  deckType: 'bridge' | 'cycleway' | 'rail';
+  halfWidth: number;
+  points: [number, number, number][]; // [x, y, z]
+}
+
+export interface PolylineFeature {
+  name: string;
+  cls?: string;
+  pts: [number, number][];
+}
+
+export interface GreenPoly {
+  kind: 'park' | 'forest';
+  pts: [number, number][];
+}
+
+export interface CourseDef {
+  id: string;
+  name: string;
+  badge: string;
+  mode: SimMode;
+  desc: string;
+  color: string;
+  totalDistMeters: number;
+  points: [number, number, number, number][]; // [x, y, z, cumDist]
+}
+
+export interface LandmarkDef {
+  id: string;
+  name: string;
+  district: string;
+  lat: number;
+  lon: number;
+  kind: string;
+  elev: number;
+}
+
+export interface DongNode {
+  name: string;
+  lat: number;
+  lon: number;
+  place: string;
+}
+
+export interface StationNode {
+  name: string;
+  lat: number;
+  lon: number;
+}
+
+export interface WorldVectors {
+  dongjakRings: [number, number][][];
+  yongsanRings: [number, number][][];
+  nodeulseomRings: [number, number][][];
+  dongs: DongNode[];
+  stations: StationNode[];
+  bikeRentals: [number, number][];
+  bridges: BridgeDef[];
+  cycleways: PolylineFeature[];
+  mainRoads: PolylineFeature[];
+  greenPolys: GreenPoly[];
+  courses: CourseDef[];
+  landmarks: LandmarkDef[];
+}
+
+export interface SearchItem {
+  name: string;
+  kind: string;
+  district: string;
+  lat: number;
+  lon: number;
+  height?: number;
+}
+
+export interface WeatherState {
+  tempC: number;
+  windSpeedMs: number;
+  windDirDeg: number; // meteorological: blowing FROM direction (0=N, 90=E)
+  windVecX: number; // world +X (East) blowing TO
+  windVecZ: number; // world +Z (South) blowing TO
+  weatherCode: number;
+  icon: string;
+  label: string;
+  isLive: boolean;
+}
+
+export interface BuildingFootprintData {
+  count: number;
+  baseY: Float32Array;
+  topY: Float32Array;
+  vStart: Uint32Array;
+  vCount: Uint16Array;
+  styleType: Uint8Array;
+  districtCode: Uint8Array;
+  seed: Float32Array;
+  vertices: Float32Array; // [x, z, x, z, ...]
+}
+
+export interface SurfaceSample {
+  elevation: number;
+  slopeGrade: number; // rise/run (e.g. 0.08 = +8%)
+  surfaceKind: 'cycleway' | 'bridge' | 'road' | 'ground' | 'water';
+  surfaceName: string;
+  onBridgeId: string | null;
+}
+
+export interface PresetSpot {
+  id: string;
+  label: string;
+  lat: number;
+  lon: number;
+  defaultMode: SimMode;
+  headingDeg?: number;
+}
+
+export const QUICK_PRESETS: PresetSpot[] = [
+  { id: 'noryangjin', label: '노량진·수산시장', lat: 37.5133, lon: 126.9421, defaultMode: 'bicycle', headingDeg: 90 },
+  { id: 'sangdo', label: '상도·장승배기', lat: 37.5030, lon: 126.9478, defaultMode: 'bicycle', headingDeg: 10 },
+  { id: 'heukseok', label: '흑석·중앙대', lat: 37.5068, lon: 126.9586, defaultMode: 'bicycle', headingDeg: 55 },
+  { id: 'sadang', label: '사당·이수역', lat: 37.4864, lon: 126.9822, defaultMode: 'bicycle', headingDeg: 0 },
+  { id: 'boramae', label: '보라매공원', lat: 37.4935, lon: 126.9195, defaultMode: 'flight', headingDeg: 55 },
+  { id: 'hangang_br', label: '한강대교·노들섬', lat: 37.5155, lon: 126.9575, defaultMode: 'bicycle', headingDeg: 22 },
+  { id: 'dongjak_br', label: '동작대교·현충원', lat: 37.5065, lon: 126.9811, defaultMode: 'bicycle', headingDeg: 6 },
+  { id: 'ichon', label: '이촌한강공원', lat: 37.5186, lon: 126.9722, defaultMode: 'bicycle', headingDeg: 270 },
+  { id: 'jamsu', label: '잠수교·서빙고', lat: 37.5158, lon: 126.9946, defaultMode: 'bicycle', headingDeg: 335 },
+  { id: 'yongsan', label: '용산역·아모레', lat: 37.5287, lon: 126.9679, defaultMode: 'bicycle', headingDeg: 300 },
+  { id: 'itaewon', label: '이태원·해방촌', lat: 37.5345, lon: 126.9946, defaultMode: 'flight', headingDeg: 325 },
+  { id: 'namsan', label: '남산 N서울타워', lat: 37.5512, lon: 126.9873, defaultMode: 'flight', headingDeg: 210 },
+];
+
+export function latLonToWorld(meta: WorldMeta, lat: number, lon: number): [number, number] {
+  return [
+    (lon - meta.originLon) * meta.metersPerDegLon,
+    -(lat - meta.originLat) * meta.metersPerDegLat,
+  ];
+}
+
+export function worldToLatLon(meta: WorldMeta, x: number, z: number): [number, number] {
+  return [
+    meta.originLat - z / meta.metersPerDegLat,
+    meta.originLon + x / meta.metersPerDegLon,
+  ];
+}
+
+export function headingToCompass(headingRad: number): string {
+  // headingRad: 0 = North (-Z), +PI/2 = East (+X)
+  const deg = ((headingRad * 180) / Math.PI + 360) % 360;
+  const dirs = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'];
+  const idx = Math.round(deg / 45) % 8;
+  return `${dirs[idx]} ${String(Math.round(deg)).padStart(3, '0')}°`;
+}
+
+export function parseBuildingsBinary(ab: ArrayBuffer): BuildingFootprintData {
+  const dv = new DataView(ab);
+  const magic =
+    String.fromCharCode(dv.getUint8(0), dv.getUint8(1), dv.getUint8(2), dv.getUint8(3));
+  if (magic !== 'DY3B') {
+    throw new Error(`Invalid buildings.bin magic: ${magic}`);
+  }
+  const count = dv.getUint32(8, true);
+  const vertexCount = dv.getUint32(12, true);
+  const baseY = new Float32Array(count);
+  const topY = new Float32Array(count);
+  const vCount = new Uint16Array(count);
+  const styleType = new Uint8Array(count);
+  const districtCode = new Uint8Array(count);
+  const vStart = new Uint32Array(count);
+  const seed = new Float32Array(count);
+
+  let off = 16;
+  for (let i = 0; i < count; i++) {
+    baseY[i] = dv.getFloat32(off, true);
+    topY[i] = dv.getFloat32(off + 4, true);
+    vCount[i] = dv.getUint16(off + 8, true);
+    styleType[i] = dv.getUint8(off + 10);
+    districtCode[i] = dv.getUint8(off + 11);
+    vStart[i] = dv.getUint32(off + 12, true);
+    seed[i] = dv.getFloat32(off + 16, true);
+    off += 24;
+  }
+  const vertices = new Float32Array(ab, off, vertexCount * 2);
+  return { count, baseY, topY, vStart, vCount, styleType, districtCode, seed, vertices };
+}

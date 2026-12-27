@@ -1,0 +1,40 @@
+{
+  "version": "1.0.0",
+  "generatedAt": "2026-12-27T05:52:20.586Z",
+  "originLat": 37.5176,
+  "originLon": 126.958,
+  "minLat": 37.474,
+  "maxLat": 37.558,
+  "minLon": 126.901,
+  "maxLon": 127.019,
+  "metersPerDegLat": 110986.5,
+  "metersPerDegLon": 88358.2,
+  "minX": -5036.41740000019,
+  "maxX": 5389.850200000623,
+  "minZ": -4483.854599999802,
+  "maxZ": 4839.0114000005515,
+  "worldWidth": 10426.267600000814,
+  "worldDepth": 9322.866000000355,
+  "terrainW": 513,
+  "terrainH": 513,
+  "orthoW": 4096,
+  "orthoH": 3664,
+  "waterLevel": 5.2,
+  "stats": {
+    "buildingCount": 43377,
+    "buildingVertices": 228296,
+    "bridgeCount": 11,
+    "cyclewayCount": 541,
+    "roadCount": 1565,
+    "stationCount": 76,
+    "bikeRentalCount": 450,
+    "searchIndexCount": 3683
+  },
+  "sources": [
+    "AWS Open Data Terrarium DEM (z=15)",
+    "Esri World Imagery (z=16)",
+    "Overture Maps 2026-12-16.0 Buildings (OSM + 3D-GloBFP)",
+    "OpenStreetMap (Overpass API)",
+    "Open-Meteo Weather API"
+  ]
+}

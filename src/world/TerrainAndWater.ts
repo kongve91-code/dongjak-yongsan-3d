@@ -1,0 +1,375 @@
+import * as THREE from 'three';
+import { ThemeId, WorldMeta, WorldVectors } from './constants';
+import { WorldSampler } from './WorldSampler';
+
+export class TerrainAndWater {
+  readonly group = new THREE.Group();
+  readonly terrainMesh: THREE.Mesh;
+  readonly waterMesh: THREE.Mesh;
+  private readonly terrainMat: THREE.MeshStandardMaterial;
+  private readonly waterUniforms: {
+    uTime: { value: number };
+    uSunDir: { value: THREE.Vector3 };
+    uWaterColor: { value: THREE.Color };
+    uDeepColor: { value: THREE.Color };
+    uSkyColor: { value: THREE.Color };
+    uSunColor: { value: THREE.Color };
+    uGlintStrength: { value: number };
+  };
+  private readonly aerialTex: THREE.Texture;
+  private readonly twinGroup = new THREE.Group();
+  private readonly boundaryGroup = new THREE.Group();
+  private readonly treeGroup = new THREE.Group();
+
+  constructor(
+    meta: WorldMeta,
+    terrainGrid: Float32Array,
+    orthoTex: THREE.Texture,
+    vectors: WorldVectors,
+    sampler: WorldSampler,
+    maxAnisotropy: number
+  ) {
+    this.aerialTex = orthoTex;
+    this.aerialTex.colorSpace = THREE.SRGBColorSpace;
+    this.aerialTex.anisotropy = Math.min(8, maxAnisotropy);
+    this.aerialTex.wrapS = THREE.ClampToEdgeWrapping;
+    this.aerialTex.wrapT = THREE.ClampToEdgeWrapping;
+    this.aerialTex.needsUpdate = true;
+
+    // 1. High-resolution DEM terrain PlaneGeometry
+    // PlaneGeometry rotated -PI/2 has row 0 at -Z (MIN_Z = MAX_LAT = North)
+    // and col 0 at -X (MIN_X = MIN_LON = West), matching terrain.f32 and aerial_ortho.jpg 1:1!
+    const geom = new THREE.PlaneGeometry(
+      meta.worldWidth,
+      meta.worldDepth,
+      meta.terrainW - 1,
+      meta.terrainH - 1
+    );
+    geom.rotateX(-Math.PI / 2);
+
+    const pos = geom.attributes.position as THREE.BufferAttribute;
+    for (let i = 0; i < terrainGrid.length; i++) {
+      pos.setY(i, terrainGrid[i]);
+    }
+    geom.computeVertexNormals();
+
+    this.terrainMat = new THREE.MeshStandardMaterial({
+      map: this.aerialTex,
+      roughness: 0.94,
+      metalness: 0.02,
+      color: new THREE.Color(0xffffff),
+    });
+
+    this.terrainMesh = new THREE.Mesh(geom, this.terrainMat);
+    this.terrainMesh.position.set(
+      (meta.minX + meta.maxX) * 0.5,
+      0,
+      (meta.minZ + meta.maxZ) * 0.5
+    );
+    this.terrainMesh.receiveShadow = true;
+    this.group.add(this.terrainMesh);
+
+    // 2. Animated Han River water shader at y = WATER_LEVEL (5.2m)
+    this.waterUniforms = {
+      uTime: { value: 0 },
+      uSunDir: { value: new THREE.Vector3(-0.6, 0.45, 0.5).normalize() },
+      uWaterColor: { value: new THREE.Color('#1d5e80') },
+      uDeepColor: { value: new THREE.Color('#0c2f47') },
+      uSkyColor: { value: new THREE.Color('#8ec5e8') },
+      uSunColor: { value: new THREE.Color('#fff1cc') },
+      uGlintStrength: { value: 0.7 },
+    };
+
+    const waterGeom = new THREE.PlaneGeometry(meta.worldWidth + 2400, meta.worldDepth + 2400, 1, 1);
+    waterGeom.rotateX(-Math.PI / 2);
+
+    const waterMat = new THREE.ShaderMaterial({
+      transparent: true,
+      uniforms: this.waterUniforms,
+      vertexShader: /* glsl */ `
+        varying vec3 vWorldPos;
+        void main() {
+          vec4 wp = modelMatrix * vec4(position, 1.0);
+          vWorldPos = wp.xyz;
+          gl_Position = projectionMatrix * viewMatrix * wp;
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        uniform float uTime;
+        uniform vec3 uSunDir;
+        uniform vec3 uWaterColor;
+        uniform vec3 uDeepColor;
+        uniform vec3 uSkyColor;
+        uniform vec3 uSunColor;
+        uniform float uGlintStrength;
+        varying vec3 vWorldPos;
+
+        float wave(vec2 p, vec2 dir, float freq, float speed) {
+          return sin(dot(p, dir) * freq + uTime * speed);
+        }
+
+        void main() {
+          vec2 p = vWorldPos.xz;
+          float h1 = wave(p, normalize(vec2(1.0, 0.19)), 0.031, 0.9);
+          float h2 = wave(p, normalize(vec2(-0.57, 0.82)), 0.053, 1.3);
+          float h3 = wave(p, normalize(vec2(0.37, -0.93)), 0.097, 1.75);
+          float h4 = wave(p, normalize(vec2(0.81, 0.59)), 0.017, 0.6);
+          float h5 = wave(p, normalize(vec2(-0.91, -0.41)), 0.163, 2.2);
+
+          vec3 n = normalize(vec3(
+            h1 * 0.014 + h2 * 0.011 + h3 * 0.008 + h5 * 0.006,
+            1.0,
+            h2 * 0.012 - h3 * 0.009 + h4 * 0.013 + h5 * 0.005
+          ));
+          vec3 v = normalize(cameraPosition - vWorldPos);
+          float fresnel = pow(1.0 - max(dot(n, v), 0.0), 3.4);
+
+          vec3 base = mix(uDeepColor, uWaterColor, 0.55 + 0.22 * (h4 * 0.6 + h1 * 0.4));
+          vec3 col = mix(base, uSkyColor, clamp(fresnel * 0.82 + 0.10, 0.0, 0.88));
+
+          // Smooth sun-glint / moon-glint reflection
+          vec3 hVec = normalize(uSunDir + v);
+          float spec = pow(max(dot(n, hVec), 0.0), 120.0) * 1.15 * uGlintStrength;
+          float broadSpec = pow(max(dot(n, hVec), 0.0), 14.0) * 0.24 * uGlintStrength;
+          col += uSunColor * (spec + broadSpec);
+
+          float foam = smoothstep(0.85, 0.99, 0.5 + 0.5 * h1 * h3) * 0.035;
+          col += vec3(foam);
+
+          gl_FragColor = vec4(col, 0.91);
+        }
+      `,
+    });
+
+    this.waterMesh = new THREE.Mesh(waterGeom, waterMat);
+    this.waterMesh.position.set(
+      (meta.minX + meta.maxX) * 0.5,
+      meta.waterLevel,
+      (meta.minZ + meta.maxZ) * 0.5
+    );
+    this.group.add(this.waterMesh);
+
+    // 3. District boundaries (동작구 Cyan / 용산구 Amber) — visible in Digital Twin mode (subtle in aerial)
+    this.buildBoundaries(vectors, sampler);
+    this.group.add(this.boundaryGroup);
+
+    // 4. Procedural 3D trees on Namsan, Seodalsan, Guksabong, Boramae, Nodeulseom, Yongsan Park
+    this.buildVegetation(vectors, sampler);
+    this.group.add(this.treeGroup);
+
+    // 5. Twin ground subtle grid overlay
+    this.buildTwinGrid(meta);
+    this.group.add(this.twinGroup);
+    this.twinGroup.visible = false;
+  }
+
+  private buildBoundaries(vectors: WorldVectors, sampler: WorldSampler) {
+    const addRing = (rings: [number, number][][], color: number, yOff: number, opacity: number) => {
+      const mat = new THREE.LineBasicMaterial({ color, transparent: true, opacity });
+      for (const ring of rings) {
+        const pts: THREE.Vector3[] = [];
+        for (const [x, z] of ring) {
+          const y = Math.max(sampler.meta.waterLevel + 1.4, sampler.sampleTerrain(x, z)) + yOff;
+          pts.push(new THREE.Vector3(x, y, z));
+        }
+        if (pts.length >= 3) {
+          const g = new THREE.BufferGeometry().setFromPoints(pts);
+          this.boundaryGroup.add(new THREE.Line(g, mat));
+        }
+      }
+    };
+    addRing(vectors.dongjakRings, 0x06b6d4, 6.0, 0.78);
+    addRing(vectors.yongsanRings, 0xf59e0b, 6.5, 0.82);
+  }
+
+  private buildTwinGrid(meta: WorldMeta) {
+    const grid = new THREE.GridHelper(Math.max(meta.worldWidth, meta.worldDepth), 48, 0x1e3a5f, 0x122238);
+    grid.position.set(
+      (meta.minX + meta.maxX) * 0.5,
+      meta.waterLevel - 0.15,
+      (meta.minZ + meta.maxZ) * 0.5
+    );
+    this.twinGroup.add(grid);
+  }
+
+  private buildVegetation(vectors: WorldVectors, sampler: WorldSampler) {
+    // Scatter realistic trees inside OSM green polygons (parks/forests) & Namsan/Seodalsan slopes
+    const positions: { x: number; y: number; z: number; scale: number; tint: number }[] = [];
+    let rng = 42197;
+    const rand = () => {
+      rng = (rng * 1664525 + 1013904223) >>> 0;
+      return rng / 4294967295;
+    };
+
+    const pointInPoly = (x: number, z: number, pts: [number, number][]) => {
+      let inside = false;
+      for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+        const xi = pts[i][0], zi = pts[i][1];
+        const xj = pts[j][0], zj = pts[j][1];
+        if ((zi > z) !== (zj > z) && x < ((xj - xi) * (z - zi)) / (zj - zi + 1e-12) + xi) {
+          inside = !inside;
+        }
+      }
+      return inside;
+    };
+
+    // Place trees inside larger OSM park/forest polygons
+    const maxTrees = 3600;
+    const polys = vectors.greenPolys;
+    for (let pi = 0; pi < polys.length && positions.length < maxTrees; pi++) {
+      const poly = polys[pi];
+      let bx0 = Infinity, bz0 = Infinity, bx1 = -Infinity, bz1 = -Infinity;
+      for (const [x, z] of poly.pts) {
+        if (x < bx0) bx0 = x;
+        if (x > bx1) bx1 = x;
+        if (z < bz0) bz0 = z;
+        if (z > bz1) bz1 = z;
+      }
+      const areaApprox = (bx1 - bx0) * (bz1 - bz0);
+      if (areaApprox < 3000) continue;
+      const density = poly.kind === 'forest' ? 1 / 2800 : 1 / 5200;
+      const target = Math.min(120, Math.floor(areaApprox * density));
+      let tries = 0;
+      let added = 0;
+      while (added < target && tries < target * 4 && positions.length < maxTrees) {
+        tries++;
+        const x = bx0 + rand() * (bx1 - bx0);
+        const z = bz0 + rand() * (bz1 - bz0);
+        if (!pointInPoly(x, z, poly.pts)) continue;
+        const y = sampler.sampleTerrain(x, z);
+        if (y < sampler.meta.waterLevel + 1.0) continue;
+        positions.push({
+          x,
+          y,
+          z,
+          scale: 0.72 + rand() * 0.95,
+          tint: rand(),
+        });
+        added++;
+      }
+    }
+
+    // Extra lush groves on Namsan, Seodalsan (National Cemetery), and Nodeulseom lawn edge
+    const extraGroves = [
+      { cx: (126.9882 - sampler.meta.originLon) * sampler.meta.metersPerDegLon, cz: -(37.5512 - sampler.meta.originLat) * sampler.meta.metersPerDegLat, r: 620, n: 650 },
+      { cx: (126.9612 - sampler.meta.originLon) * sampler.meta.metersPerDegLon, cz: -(37.5003 - sampler.meta.originLat) * sampler.meta.metersPerDegLat, r: 420, n: 320 },
+      { cx: (126.9422 - sampler.meta.originLon) * sampler.meta.metersPerDegLon, cz: -(37.4968 - sampler.meta.originLat) * sampler.meta.metersPerDegLat, r: 340, n: 220 },
+      { cx: (126.9562 - sampler.meta.originLon) * sampler.meta.metersPerDegLon, cz: -(37.5176 - sampler.meta.originLat) * sampler.meta.metersPerDegLat, r: 160, n: 60 },
+    ];
+    for (const g of extraGroves) {
+      for (let i = 0; i < g.n && positions.length < 4900; i++) {
+        const ang = rand() * Math.PI * 2;
+        const rad = Math.sqrt(rand()) * g.r;
+        const x = g.cx + Math.cos(ang) * rad;
+        const z = g.cz + Math.sin(ang) * rad;
+        if (rad < 48 && g.r > 500) continue; // Keep N Seoul Tower plaza clear
+        const y = sampler.sampleTerrain(x, z);
+        if (y < sampler.meta.waterLevel + 1.5) continue;
+        positions.push({ x, y, z, scale: 0.78 + rand() * 0.9, tint: rand() });
+      }
+    }
+
+    if (positions.length === 0) return;
+    const crownGeom = new THREE.DodecahedronGeometry(4.6, 0);
+    crownGeom.translate(0, 5.2, 0);
+    const crownMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      roughness: 0.92,
+      metalness: 0.0,
+    });
+    const inst = new THREE.InstancedMesh(crownGeom, crownMat, positions.length);
+    const dummy = new THREE.Object3D();
+    const color = new THREE.Color();
+    const palette = [0x2f5f35, 0x3b733e, 0x264e2e, 0x4b7f41, 0x5c803b];
+
+    for (let i = 0; i < positions.length; i++) {
+      const p = positions[i];
+      dummy.position.set(p.x, p.y - 0.5, p.z);
+      dummy.rotation.set(0, p.tint * Math.PI * 2, 0);
+      dummy.scale.set(p.scale, p.scale * (0.88 + p.tint * 0.35), p.scale);
+      dummy.updateMatrix();
+      inst.setMatrixAt(i, dummy.matrix);
+      color.setHex(palette[Math.floor(p.tint * palette.length) % palette.length]);
+      inst.setColorAt(i, color);
+    }
+    inst.instanceMatrix.needsUpdate = true;
+    if (inst.instanceColor) inst.instanceColor.needsUpdate = true;
+    inst.castShadow = false;
+    inst.receiveShadow = true;
+    this.treeGroup.add(inst);
+  }
+
+  applyTheme(theme: ThemeId, sunDir: THREE.Vector3) {
+    this.waterUniforms.uSunDir.value.copy(sunDir).normalize();
+    if (theme === 'aerial') {
+      this.terrainMat.map = this.aerialTex;
+      this.terrainMat.color.setHex(0xffffff);
+      this.terrainMat.roughness = 0.94;
+      this.terrainMat.needsUpdate = true;
+      this.waterUniforms.uWaterColor.value.set('#1f668c');
+      this.waterUniforms.uDeepColor.value.set('#0e324b');
+      this.waterUniforms.uSkyColor.value.set('#9fd0f0');
+      this.waterUniforms.uSunColor.value.set('#fff5db');
+      this.waterUniforms.uGlintStrength.value = 0.72;
+      this.twinGroup.visible = false;
+      this.boundaryGroup.children.forEach((c) => {
+        const l = c as THREE.Line;
+        (l.material as THREE.LineBasicMaterial).opacity = 0.35;
+      });
+      this.treeGroup.visible = true;
+    } else if (theme === 'twin') {
+      this.terrainMat.map = null;
+      this.terrainMat.color.setHex(0x162235);
+      this.terrainMat.roughness = 0.85;
+      this.terrainMat.needsUpdate = true;
+      this.waterUniforms.uWaterColor.value.set('#0b2f4f');
+      this.waterUniforms.uDeepColor.value.set('#06192c');
+      this.waterUniforms.uSkyColor.value.set('#1e3a5f');
+      this.waterUniforms.uSunColor.value.set('#38bdf8');
+      this.waterUniforms.uGlintStrength.value = 0.35;
+      this.twinGroup.visible = true;
+      this.boundaryGroup.children.forEach((c) => {
+        const l = c as THREE.Line;
+        (l.material as THREE.LineBasicMaterial).opacity = 1.0;
+      });
+      this.treeGroup.visible = false;
+    } else if (theme === 'sunset') {
+      this.terrainMat.map = this.aerialTex;
+      this.terrainMat.color.setHex(0xffd7b5);
+      this.terrainMat.roughness = 0.92;
+      this.terrainMat.needsUpdate = true;
+      this.waterUniforms.uWaterColor.value.set('#34506d');
+      this.waterUniforms.uDeepColor.value.set('#1a2335');
+      this.waterUniforms.uSkyColor.value.set('#f59e5a');
+      this.waterUniforms.uSunColor.value.set('#ff9b42');
+      this.waterUniforms.uGlintStrength.value = 1.65;
+      this.twinGroup.visible = false;
+      this.boundaryGroup.children.forEach((c) => {
+        const l = c as THREE.Line;
+        (l.material as THREE.LineBasicMaterial).opacity = 0.45;
+      });
+      this.treeGroup.visible = true;
+    } else {
+      // night
+      this.terrainMat.map = this.aerialTex;
+      this.terrainMat.color.setHex(0x28354f);
+      this.terrainMat.roughness = 0.9;
+      this.terrainMat.needsUpdate = true;
+      this.waterUniforms.uWaterColor.value.set('#142a4d');
+      this.waterUniforms.uDeepColor.value.set('#081326');
+      this.waterUniforms.uSkyColor.value.set('#22355d');
+      this.waterUniforms.uSunColor.value.set('#93c5fd');
+      this.waterUniforms.uGlintStrength.value = 0.65;
+      this.twinGroup.visible = false;
+      this.boundaryGroup.children.forEach((c) => {
+        const l = c as THREE.Line;
+        (l.material as THREE.LineBasicMaterial).opacity = 0.72;
+      });
+      this.treeGroup.visible = true;
+    }
+  }
+
+  update(elapsedSec: number) {
+    this.waterUniforms.uTime.value = elapsedSec;
+  }
+}

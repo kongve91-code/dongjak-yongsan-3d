@@ -1,0 +1,235 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
+    />
+    <title>동작→용산 3D 시뮬레이터 · 한강 비행·자전거</title>
+    <link rel="preconnect" href="https://cdn.jsdelivr.net" />
+    <link
+      rel="stylesheet"
+      href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard/dist/web/static/pretendard-dynamic-subset.css"
+    />
+  </head>
+  <body>
+    <div id="canvas-root"></div>
+    <div id="pin-layer" aria-hidden="true"></div>
+
+    <div id="loading-overlay">
+      <div class="loading-card">
+        <div class="loading-badge">SEOUL 3D REAL-DATA TWIN</div>
+        <h1>동작구 → 용산구 3D 시뮬레이터</h1>
+        <p class="loading-sub">실측 DEM 지형 · 위성 정사영상 · Overture 3D 건물 · 한강 교량·자전거도로 로드 중</p>
+        <div class="loading-bar-track">
+          <div id="loading-bar-fill"></div>
+        </div>
+        <div id="loading-status">월드 메타데이터 준비 중...</div>
+      </div>
+    </div>
+
+    <div id="hud-root" class="hidden">
+      <!-- 상단 바: 모드 스위치 · 행정구역 · 검색 · 날씨 · 테마 -->
+      <header id="top-bar">
+        <div class="top-left">
+          <div class="mode-switch" role="tablist" aria-label="이동 모드">
+            <button id="btn-mode-bike" class="mode-btn active" type="button" title="Tab 키로 즉시 전환">
+              <span class="ico">🚲</span> 자전거
+            </button>
+            <button id="btn-mode-flight" class="mode-btn" type="button" title="Tab 키로 즉시 전환">
+              <span class="ico">🪽</span> 창공 비행
+            </button>
+          </div>
+          <div id="location-pill" class="glass-pill">
+            <span id="loc-district" class="district-tag dj">동작구</span>
+            <span id="loc-dong" class="loc-dong">노량진동</span>
+            <span class="loc-sep">·</span>
+            <span id="loc-surface" class="loc-surface">한강대교</span>
+          </div>
+        </div>
+
+        <div class="top-center">
+          <div class="search-wrap">
+            <input
+              id="search-input"
+              type="search"
+              placeholder="건물·아파트·역·동 검색 ( / )"
+              autocomplete="off"
+              spellcheck="false"
+            />
+            <button id="search-clear" type="button" title="지우기">×</button>
+            <div id="search-results" class="search-dropdown hidden"></div>
+          </div>
+        </div>
+
+        <div class="top-right">
+          <div id="weather-pill" class="glass-pill weather-pill" title="실시간 서울 기상·풍속 (Open-Meteo)">
+            <span id="wx-icon">☀️</span>
+            <span id="wx-temp">--°C</span>
+            <span id="wx-wind">바람 --m/s</span>
+          </div>
+          <div class="theme-group" role="group" aria-label="시간·테마">
+            <button class="theme-btn active" data-theme="aerial" type="button" title="1: 실사 위성·항공">실사</button>
+            <button class="theme-btn" data-theme="twin" type="button" title="2: 어반 디지털트윈">트윈</button>
+            <button class="theme-btn" data-theme="sunset" type="button" title="3: 한강 노을">노을</button>
+            <button class="theme-btn" data-theme="night" type="button" title="4: 서울 야경">야경</button>
+          </div>
+          <button id="btn-map-toggle" class="icon-btn mobile-only-btn" type="button" title="미니맵 보기">맵</button>
+          <button id="btn-pins" class="icon-btn active" type="button" title="랜드마크 핀 토글 (L)">핀</button>
+          <button id="btn-sound" class="icon-btn active" type="button" title="사운드 켜기/끄기">소리</button>
+          <button id="btn-help" class="icon-btn" type="button" title="조작키 안내 (H)">도움</button>
+        </div>
+      </header>
+
+      <!-- 행정구역 경계 돌파 토스트 -->
+      <div id="crossing-toast" class="hidden"></div>
+
+      <!-- 좌측 코스 & 빠른 출발 패널 -->
+      <aside id="left-panel">
+        <div class="panel-header">
+          <span>코스 &amp; 빠른 이동</span>
+          <button id="btn-toggle-panel" type="button" title="패널 접기/펼치기">▾</button>
+        </div>
+        <div id="left-panel-body">
+          <div class="panel-section-title">추천 코스 (실제 도로·교량 선형)</div>
+          <div id="course-list" class="course-list"></div>
+          <div class="panel-section-title">동작→용산 주요 거점</div>
+          <div id="preset-grid" class="preset-grid"></div>
+          <div class="panel-section-title flight-only-row" id="flight-sub-row">
+            비행 방식 (V)
+            <div class="submode-pills">
+              <button id="btn-flight-glider" class="sub-btn active" type="button">글라이더</button>
+              <button id="btn-flight-drone" class="sub-btn" type="button">드론</button>
+            </div>
+          </div>
+          <div class="panel-section-title bike-only-row" id="bike-sub-row">
+            시점 (C) · 변속
+            <div class="submode-pills">
+              <button id="btn-cam-toggle" class="sub-btn" type="button">3인칭</button>
+              <button id="btn-auto-gear" class="sub-btn active" type="button">자동기어</button>
+            </div>
+          </div>
+        </div>
+      </aside>
+
+      <!-- 하단 중앙 계기판 -->
+      <div id="telemetry-bar">
+        <div class="tele-main">
+          <span id="tele-speed">0</span>
+          <span class="tele-unit">km/h</span>
+        </div>
+        <div class="tele-divider"></div>
+        <div class="tele-grid">
+          <div class="tele-cell">
+            <span class="tele-label">해발고도</span>
+            <span id="tele-alt" class="tele-val">0.0 m</span>
+          </div>
+          <div class="tele-cell" id="cell-grade">
+            <span class="tele-label" id="label-grade">경사도</span>
+            <span id="tele-grade" class="tele-val">0.0%</span>
+          </div>
+          <div class="tele-cell" id="cell-power">
+            <span class="tele-label" id="label-power">기어 · 파워</span>
+            <span id="tele-power" class="tele-val">3단 · 0W</span>
+          </div>
+          <div class="tele-cell" id="cell-extra">
+            <span class="tele-label" id="label-extra">케이던스</span>
+            <span id="tele-extra" class="tele-val">0 RPM</span>
+          </div>
+          <div class="tele-cell">
+            <span class="tele-label">방위</span>
+            <span id="tele-hdg" class="tele-val">N 000°</span>
+          </div>
+        </div>
+        <div id="attitude-wrap" class="attitude-wrap hidden" title="피치 / 뱅크 인공수평계">
+          <div id="attitude-horizon"></div>
+          <div class="attitude-cross"></div>
+        </div>
+      </div>
+
+      <!-- 우측 하단 미니맵 & 고도 단면도 -->
+      <div id="minimap-panel">
+        <div class="minimap-head">
+          <span>동작·용산 레이더 (클릭 이동)</span>
+          <span id="course-progress-label">0.0 km</span>
+        </div>
+        <canvas id="minimap-canvas" width="236" height="212"></canvas>
+        <div id="elev-profile-wrap">
+          <canvas id="elev-canvas" width="236" height="54"></canvas>
+        </div>
+      </div>
+
+      <!-- 모바일 멀티터치 조이스틱 & 액션 패드 -->
+      <div id="touch-controls" class="hidden" aria-label="터치 조작 패드">
+        <div id="touch-joy-zone">
+          <div id="touch-joy-base">
+            <div id="touch-joy-knob"></div>
+          </div>
+          <span class="touch-joy-hint">조향·전진</span>
+        </div>
+        <div id="touch-actions">
+          <button id="btn-touch-boost" class="touch-btn boost" type="button">⚡ 스프린트</button>
+          <button id="btn-touch-up" class="touch-btn" type="button">▲ 점프</button>
+          <button id="btn-touch-down" class="touch-btn warn" type="button">▼ 브레이크</button>
+          <button id="btn-touch-bell" class="touch-btn bell" type="button">🔔 벨</button>
+        </div>
+      </div>
+
+      <!-- 하단 키 힌트 -->
+      <div id="key-strip">
+        <span><kbd>W/S</kbd> 가속·피치</span>
+        <span><kbd>A/D</kbd> 조향·뱅크</span>
+        <span><kbd>Shift</kbd> 스프린트·부스트</span>
+        <span><kbd>Tab</kbd> 자전거↔비행</span>
+        <span><kbd>V</kbd> 글라이더/드론</span>
+        <span><kbd>C</kbd> 시점/하강</span>
+        <span><kbd>B</kbd> 따르릉</span>
+        <span><kbd>1∼4</kbd> 테마</span>
+      </div>
+
+      <!-- 조작키 도움말 모달 -->
+      <div id="help-modal" class="hidden" role="dialog" aria-label="조작키 안내">
+        <div class="help-card">
+          <div class="help-head">
+            <h2>동작구 → 용산구 3D 시뮬레이터 조작 안내</h2>
+            <button id="btn-close-help" type="button">닫기</button>
+          </div>
+          <div class="help-cols">
+            <div>
+              <h3>공통</h3>
+              <p><kbd>Tab</kbd> 현재 위치에서 자전거 ↔ 창공 비행 즉시 전환</p>
+              <p><kbd>1∼4</kbd> 실사 위성 · 디지털트윈 · 노을 · 서울 야경 전환</p>
+              <p><kbd>/</kbd> 건물·아파트·역·동 검색 후 즉시 이동</p>
+              <p><kbd>L</kbd> 랜드마크·역 거리 핀 토글</p>
+              <p><kbd>R</kbd> 현재 코스 시작점 복귀</p>
+              <p><kbd>마우스 드래그</kbd> 주변 둘러보기 (자유 시점)</p>
+            </div>
+            <div>
+              <h3>자전거 주행</h3>
+              <p><kbd>W</kbd>/<kbd>↑</kbd> 페달링 · <kbd>Shift</kbd> 댄싱 스프린트</p>
+              <p><kbd>S</kbd>/<kbd>↓</kbd>/<kbd>Space</kbd> 디스크 브레이크</p>
+              <p><kbd>A/D</kbd> 또는 <kbd>←/→</kbd> 코너링 뱅크 조향</p>
+              <p><kbd>Q/E</kbd> 1∼8단 수동 변속</p>
+              <p><kbd>C</kbd> 3인칭 ↔ 1인칭 핸들바 콕핏 시점</p>
+              <p><kbd>B</kbd> 따르릉 벨 · <kbd>Alt</kbd> 버니합 점프</p>
+            </div>
+            <div>
+              <h3>창공 비행</h3>
+              <p><kbd>V</kbd> 글라이더 비행 ↔ 자유 호버 드론 전환</p>
+              <p><b>글라이더:</b> <kbd>W/S</kbd> 기수 숙임/들기, <kbd>A/D</kbd> 뱅크 선회</p>
+              <p><kbd>Space</kbd> 상승 추력 · <kbd>C</kbd> 하강 · <kbd>Shift</kbd> 부스트</p>
+              <p><kbd>Ctrl</kbd> 에어브레이크 저속 비행</p>
+              <p><b>드론:</b> <kbd>WASD</kbd> 수평 이동, <kbd>Space/C</kbd> 상승/하강</p>
+            </div>
+          </div>
+          <div class="help-sources">
+            실공간 데이터: AWS Terrain Tiles (DEM z15) · Esri World Imagery (z16) · Overture Maps 2026-12-16 (3D 건물) · OpenStreetMap (도로·자전거길·교량·따릉이·역) · Open-Meteo (실시간 기상)
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

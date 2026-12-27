@@ -1,0 +1,30 @@
+{
+  "name": "dongjak-yongsan-3d",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "build:data": "node scripts/build-world-data.mjs",
+    "verify:data": "node scripts/verify-world-data.mjs",
+    "dev": "vite --port 5173 --host 0.0.0.0",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview --port 5173 --host 0.0.0.0"
+  },
+  "dependencies": {
+    "earcut": "^3.0.1",
+    "three": "^0.188.0"
+  },
+  "devDependencies": {
+    "@mapbox/vector-tile": "^3.0.0",
+    "@types/earcut": "^3.0.0",
+    "@types/node": "^22.10.0",
+    "@types/pngjs": "^6.0.5",
+    "@types/three": "^0.188.0",
+    "pbf": "^5.2.1",
+    "pmtiles": "^4.5.0",
+    "pngjs": "^7.0.0",
+    "sharp": "^0.35.6",
+    "typescript": "^5.7.2",
+    "vite": "^8.4.6"
+  }
+}
