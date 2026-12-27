@@ -402,8 +402,21 @@ async function buildTerrain(waterPolys, nodeulseomRings) {
 // =========================================================================
 async function buildAerialOrtho() {
   const outPath = path.join(OUT_DIR, 'aerial_ortho.jpg');
+  const out2kPath = path.join(OUT_DIR, 'aerial_ortho_2k.jpg');
+  const ensure2k = async () => {
+    if (!fs.existsSync(out2kPath) || fs.statSync(out2kPath).size < 200000) {
+      await sharp(outPath)
+        .resize(2048, 1832, { kernel: sharp.kernel.lanczos3 })
+        .jpeg({ quality: 84, mozjpeg: true })
+        .toFile(out2kPath);
+      console.log(`[ortho] Wrote aerial_ortho_2k.jpg (${(fs.statSync(out2kPath).size / 1024 / 1024).toFixed(2)} MB)`);
+    } else {
+      console.log(`[ortho] Reusing aerial_ortho_2k.jpg (${(fs.statSync(out2kPath).size / 1024 / 1024).toFixed(2)} MB)`);
+    }
+  };
   if (fs.existsSync(outPath) && fs.statSync(outPath).size > 500000) {
     console.log(`[ortho] Reusing aerial_ortho.jpg (${(fs.statSync(outPath).size / 1024 / 1024).toFixed(2)} MB)`);
+    await ensure2k();
     return;
   }
   const z = 16;
@@ -448,6 +461,7 @@ async function buildAerialOrtho() {
   }
   await sharp(outBuf, { raw: { width: ORTHO_W, height: ORTHO_H, channels: 3 } }).jpeg({ quality: 86, mozjpeg: true }).toFile(outPath);
   console.log(`[ortho] Wrote aerial_ortho.jpg (${(fs.statSync(outPath).size / 1024 / 1024).toFixed(2)} MB)`);
+  await ensure2k();
 }
 
 // =========================================================================
@@ -1583,7 +1597,7 @@ async function main() {
   };
   fs.writeFileSync(path.join(OUT_DIR, 'world_vectors.json'), JSON.stringify(vectors));
 
-  // Rich Search Index (landmarks + stations + dongs + named buildings + 따릉이 + ALL Dongjak/Yongsan stores!)
+  // Slim Search Index (landmarks + stations + dongs + named buildings + 따릉이; stores searched directly from stores_and_meta.json!)
   const searchItems = [];
   const seenKeys = new Set();
   const pushItem = (it) => {
@@ -1596,7 +1610,6 @@ async function main() {
   for (const s of uniqueStations) pushItem({ name: `${s.name}역`, kind: '역', district: '', lat: s.lat, lon: s.lon });
   for (const d of vectors.dongs) pushItem({ name: d.name, kind: '동', district: '', lat: d.lat, lon: d.lon });
   for (const b of fusion.namedBuildings) pushItem({ name: b.name, kind: b.kind, district: b.district, lat: b.lat, lon: b.lon, height: b.height });
-  for (const st of fusion.searchableStores) pushItem(st);
   for (const r of rentalsInBounds) pushItem({ name: r.name, kind: '따릉이', district: '', lat: r.lat, lon: r.lon });
   fs.writeFileSync(path.join(OUT_DIR, 'search_index.json'), JSON.stringify(searchItems));
 
@@ -1621,7 +1634,7 @@ async function main() {
       roadCount: mainRoads.length,
       stationCount: uniqueStations.length,
       bikeRentalCount: rentalsInBounds.length,
-      searchIndexCount: searchItems.length,
+      searchIndexCount: searchItems.length + fusion.storeCount,
     },
     sources: [
       'AWS Open Data Terrarium DEM (z=15)',

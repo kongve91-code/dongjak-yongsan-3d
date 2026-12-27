@@ -13,6 +13,7 @@ import {
   WeatherState,
   WorldMeta,
   WorldVectors,
+  worldToLatLon,
 } from '../world/constants';
 
 export interface HudCallbacks {
@@ -25,6 +26,7 @@ export interface HudCallbacks {
   onToggleAutoGear: () => void;
   onToggleSound: () => boolean;
   onToggleSigns: () => boolean;
+  onToggleQuality?: () => 'eco' | 'high';
   onFocusBuilding: (bIdx: number, mode: SimMode) => void;
   onFocusStore: (sIdx: number) => void;
   onCloseInspector: () => void;
@@ -49,6 +51,7 @@ export class HudController {
   private readonly elWxTemp = document.getElementById('wx-temp')!;
   private readonly elWxWind = document.getElementById('wx-wind')!;
   private readonly elPinsBtn = document.getElementById('btn-pins')!;
+  private readonly elQualityBtn = document.getElementById('btn-quality')!;
   private readonly elSignsBtn = document.getElementById('btn-signs')!;
   private readonly elMapToggle = document.getElementById('btn-map-toggle')!;
   private readonly elMinimapPanel = document.getElementById('minimap-panel')!;
@@ -103,8 +106,13 @@ export class HudController {
   private pinsEnabled = true;
   private pinElements: { el: HTMLElement; worldPos: THREE.Vector3; distEl: HTMLElement; isLandmark: boolean }[] = [];
   private activeCourse: CourseDef | null = null;
+  private storesMeta: StoresAndMeta | null = null;
+  private triggerSearch: (() => void) | null = null;
   private lastDistrict: string = '';
   private toastTimer = 0;
+  private hudAccum = 1; // force first update immediately
+  private lastPinDistTick = 1;
+  private lastTextCache: Record<string, string> = {};
 
   constructor(
     meta: WorldMeta,
@@ -305,6 +313,11 @@ export class HudController {
     });
 
     this.elPinsBtn.addEventListener('click', () => this.togglePins());
+    this.elQualityBtn.addEventListener('click', () => {
+      if (this.cb.onToggleQuality) {
+        this.setQualityUI(this.cb.onToggleQuality());
+      }
+    });
     this.elSignsBtn.addEventListener('click', () => {
       const on = this.cb.onToggleSigns();
       this.elSignsBtn.classList.toggle('active', on);
@@ -357,7 +370,7 @@ export class HudController {
       }
     });
 
-    // Search autocomplete
+    // Search autocomplete (searches core search_index + direct columnar stores_and_meta!)
     const renderSearch = () => {
       const q = this.elSearch.value.trim().toLowerCase();
       if (!q) {
@@ -365,7 +378,7 @@ export class HudController {
         this.elSearchResults.innerHTML = '';
         return;
       }
-      const matches: SearchItem[] = [];
+      const matches: (SearchItem & { storeIdx?: number })[] = [];
       for (const it of this.searchItems) {
         if (
           it.name.toLowerCase().includes(q) ||
@@ -374,6 +387,18 @@ export class HudController {
         ) {
           matches.push(it);
           if (matches.length >= 30) break;
+        }
+      }
+      if (this.storesMeta && matches.length < 30) {
+        const sm = this.storesMeta;
+        const n = sm.sName.length;
+        for (let i = 0; i < n && matches.length < 30; i++) {
+          const sn = sm.sName[i];
+          const catName = sm.cats[sm.sCat[i]]?.name || '상가';
+          if (sn.toLowerCase().includes(q) || catName.includes(q)) {
+            const [lat, lon] = worldToLatLon(this.meta, sm.sX[i], sm.sZ[i]);
+            matches.push({ name: sn, kind: catName, district: '', lat, lon, storeIdx: i });
+          }
         }
       }
       this.elSearchResults.classList.remove('hidden');
@@ -396,7 +421,8 @@ export class HudController {
         bBike.textContent = '자전거';
         bBike.addEventListener('click', (ev) => {
           ev.stopPropagation();
-          this.cb.onTeleportLatLon(m.lat, m.lon, 'bicycle');
+          if (m.storeIdx !== undefined) this.cb.onFocusStore(m.storeIdx);
+          else this.cb.onTeleportLatLon(m.lat, m.lon, 'bicycle');
           this.elSearchResults.classList.add('hidden');
           this.elSearch.blur();
         });
@@ -413,13 +439,18 @@ export class HudController {
         acts.append(bBike, bFly);
         row.append(left, acts);
         row.addEventListener('click', () => {
-          this.cb.onTeleportLatLon(m.lat, m.lon, this.elModeFlight.classList.contains('active') ? 'flight' : 'bicycle');
+          if (m.storeIdx !== undefined && !this.elModeFlight.classList.contains('active')) {
+            this.cb.onFocusStore(m.storeIdx);
+          } else {
+            this.cb.onTeleportLatLon(m.lat, m.lon, this.elModeFlight.classList.contains('active') ? 'flight' : 'bicycle');
+          }
           this.elSearchResults.classList.add('hidden');
           this.elSearch.blur();
         });
         this.elSearchResults.appendChild(row);
       }
     };
+    this.triggerSearch = renderSearch;
 
     this.elSearch.addEventListener('input', renderSearch);
     this.elSearch.addEventListener('focus', renderSearch);
@@ -432,6 +463,22 @@ export class HudController {
         this.elSearchResults.classList.add('hidden');
       }
     });
+  }
+
+  setStoresMeta(sm: StoresAndMeta) {
+    this.storesMeta = sm;
+    if (!this.elSearchResults.classList.contains('hidden')) {
+      this.triggerSearch?.();
+    }
+  }
+
+  setQualityUI(q: 'eco' | 'high') {
+    this.elQualityBtn.textContent = q === 'high' ? '고화질' : '쾌적';
+    this.elQualityBtn.classList.toggle('active', q === 'high');
+  }
+
+  getInspectedBuildingIdx(): number {
+    return this.inspectedBldIdx;
   }
 
   focusSearch() {
@@ -447,7 +494,7 @@ export class HudController {
   showBuildingInspector(
     bIdx: number,
     bData: BuildingFootprintData,
-    sm: StoresAndMeta,
+    sm: StoresAndMeta | null,
     storeIndices: number[]
   ) {
     if (bIdx < 0 || bIdx >= bData.count) {
@@ -460,20 +507,20 @@ export class HudController {
     this.elInspBadge.textContent = distLabel;
     this.elInspBadge.className = `district-tag ${dist === 1 ? 'dj' : dist === 2 ? 'ys' : 'other'}`;
 
-    const road = sm.bRoad[bIdx] >= 0 ? sm.roads[sm.bRoad[bIdx]] : '';
-    const roadNo = sm.bRoadNo[bIdx] || '';
-    const dong = sm.bDong[bIdx] >= 0 ? sm.dongs[sm.bDong[bIdx]] : '';
-    const lot = sm.bLot[bIdx] || '';
-    const usage = sm.bUsage[bIdx] >= 0 ? sm.usages[sm.bUsage[bIdx]] : '';
-    const struct = sm.bStruct[bIdx] >= 0 ? sm.structs[sm.bStruct[bIdx]] : '';
-    const bName = sm.bName[bIdx] || (road ? `${road} ${roadNo} 건물` : `${dong || distLabel} 건물`);
+    const road = sm && sm.bRoad[bIdx] >= 0 ? sm.roads[sm.bRoad[bIdx]] : '';
+    const roadNo = sm ? (sm.bRoadNo[bIdx] || '') : '';
+    const dong = sm && sm.bDong[bIdx] >= 0 ? sm.dongs[sm.bDong[bIdx]] : '';
+    const lot = sm ? (sm.bLot[bIdx] || '') : '';
+    const usage = sm && sm.bUsage[bIdx] >= 0 ? sm.usages[sm.bUsage[bIdx]] : '';
+    const struct = sm && sm.bStruct[bIdx] >= 0 ? sm.structs[sm.bStruct[bIdx]] : '';
+    const bName = (sm && sm.bName[bIdx]) || (road ? `${road} ${roadNo} 건물` : `${dong || distLabel} 건물`);
     this.elInspName.textContent = bName;
 
     const parts: string[] = [];
     if (road) parts.push(`${distLabel} ${road}${roadNo ? ' ' + roadNo : ''}`);
     if (dong && lot) parts.push(`지번 ${dong} ${lot}`);
     else if (dong) parts.push(dong);
-    this.elInspAddr.textContent = parts.join(' · ') || `${distLabel} (주소 미등록)`;
+    this.elInspAddr.textContent = parts.join(' · ') || (sm ? `${distLabel} (주소 미등록)` : `${distLabel} · 상가/대장 스트리밍 중...`);
 
     const gf = bData.groundFloors[bIdx];
     const uf = bData.underFloors[bIdx];
@@ -488,7 +535,13 @@ export class HudController {
     if (yr >= 1900) chips.push(`<span class="insp-chip">${yr}년 준공</span>`);
     this.elInspSpecs.innerHTML = chips.join('');
 
-    // Sort stores by floor descending (upper floors -> 1F -> B1)
+    if (!sm) {
+      this.elInspStoresHead.textContent = '입점 상호 (불러오는 중...)';
+      this.elInspStoresList.innerHTML = '<div class="insp-addr">상가·건축물대장 데이터 스트리밍 중입니다. 잠시 후 자동 표시됩니다.</div>';
+      this.elInsp.classList.remove('hidden');
+      return;
+    }
+
     const sorted = storeIndices.slice().sort((a, b) => sm.sFloor[b] - sm.sFloor[a]);
     this.elInspStoresHead.textContent = `입점 상호 (${sorted.length}곳)`;
     this.elInspStoresList.innerHTML = '';
@@ -583,56 +636,84 @@ export class HudController {
     },
     camera: THREE.PerspectiveCamera
   ) {
-    // District badge + crossing toast notification
-    this.elDistrict.textContent = district;
-    this.elDistrict.className = `district-tag ${district === '동작구' ? 'dj' : district === '용산구' ? 'ys' : 'other'}`;
-    this.elDong.textContent = dong;
-    this.elSurface.textContent = surfaceName || (mode === 'flight' ? '서울 상공' : '일반도로');
-
-    if (this.lastDistrict && this.lastDistrict !== district && (district === '동작구' || district === '용산구')) {
-      this.elToast.textContent = `${this.lastDistrict} ▶ ${district} 진입! (${dong})`;
-      this.elToast.classList.remove('hidden');
-      this.toastTimer = 3.2;
-    }
-    this.lastDistrict = district;
+    // Toast countdown every frame
     if (this.toastTimer > 0) {
       this.toastTimer -= dt;
       if (this.toastTimer <= 0) this.elToast.classList.add('hidden');
     }
 
-    // Telemetry readout
-    this.elSpeed.textContent = String(Math.round(speedMs * 3.6));
-    this.elAlt.textContent = `${y.toFixed(1)} m`;
-    this.elHdg.textContent = headingToCompass(headingRad);
+    // Throttle telemetry DOM + minimap + elevation redraws to ~12 Hz
+    this.hudAccum += dt;
+    this.lastPinDistTick += dt;
+    const doHudText = this.hudAccum >= 0.082;
+    if (doHudText) {
+      this.hudAccum = 0;
+      const setTxt = (key: string, el: HTMLElement, val: string) => {
+        if (this.lastTextCache[key] !== val) {
+          this.lastTextCache[key] = val;
+          el.textContent = val;
+        }
+      };
 
-    if (mode === 'bicycle') {
-      const slope = extra.slopePct ?? 0;
-      this.elLabelGrade.textContent = '경사도';
-      this.elGrade.textContent = `${slope >= 0 ? '+' : ''}${slope.toFixed(1)}%`;
-      this.elGrade.style.color = Math.abs(slope) > 6 ? '#fb7185' : slope < -2 ? '#34d399' : '#f8fafc';
-      this.elLabelPower.textContent = '기어 · 파워';
-      this.elPower.textContent = `${extra.gear ?? 3}단 · ${extra.powerW ?? 0}W`;
-      this.elLabelExtra.textContent = '케이던스';
-      this.elExtra.textContent = `${extra.cadenceRpm ?? 0} RPM`;
-    } else {
-      const pitchDeg = Math.round(((extra.pitchRad ?? 0) * 180) / Math.PI);
-      const rollDeg = Math.round(((extra.rollRad ?? 0) * 180) / Math.PI);
-      this.elLabelGrade.textContent = '대지고도';
-      this.elGrade.textContent = `${Math.max(0, extra.agl ?? 0).toFixed(0)} m`;
-      this.elGrade.style.color = '#c084fc';
-      this.elLabelPower.textContent = '피치 / 뱅크';
-      this.elPower.textContent = `${pitchDeg >= 0 ? '+' : ''}${pitchDeg}° / ${rollDeg}°`;
-      this.elLabelExtra.textContent = '고도계';
-      this.elExtra.textContent = `ASL ${Math.round(y)}m`;
-      this.elAttHorizon.style.transform = `translateY(${Math.max(-18, Math.min(18, -pitchDeg * 0.55))}px) rotate(${-rollDeg}deg)`;
+      setTxt('dist', this.elDistrict, district);
+      const distCls = `district-tag ${district === '동작구' ? 'dj' : district === '용산구' ? 'ys' : 'other'}`;
+      if (this.lastTextCache['distCls'] !== distCls) {
+        this.lastTextCache['distCls'] = distCls;
+        this.elDistrict.className = distCls;
+      }
+      setTxt('dong', this.elDong, dong);
+      setTxt('surf', this.elSurface, surfaceName || (mode === 'flight' ? '서울 상공' : '일반도로'));
+
+      if (this.lastDistrict && this.lastDistrict !== district && (district === '동작구' || district === '용산구')) {
+        this.elToast.textContent = `${this.lastDistrict} ▶ ${district} 진입! (${dong})`;
+        this.elToast.classList.remove('hidden');
+        this.toastTimer = 3.2;
+      }
+      this.lastDistrict = district;
+
+      setTxt('spd', this.elSpeed, String(Math.round(speedMs * 3.6)));
+      setTxt('alt', this.elAlt, `${y.toFixed(1)} m`);
+      setTxt('hdg', this.elHdg, headingToCompass(headingRad));
+
+      if (mode === 'bicycle') {
+        const slope = extra.slopePct ?? 0;
+        setTxt('lGrade', this.elLabelGrade, '경사도');
+        setTxt('grade', this.elGrade, `${slope >= 0 ? '+' : ''}${slope.toFixed(1)}%`);
+        const gc = Math.abs(slope) > 6 ? '#fb7185' : slope < -2 ? '#34d399' : '#f8fafc';
+        if (this.lastTextCache['gCol'] !== gc) {
+          this.lastTextCache['gCol'] = gc;
+          this.elGrade.style.color = gc;
+        }
+        setTxt('lPwr', this.elLabelPower, '기어 · 파워');
+        setTxt('pwr', this.elPower, `${extra.gear ?? 3}단 · ${extra.powerW ?? 0}W`);
+        setTxt('lExt', this.elLabelExtra, '케이던스');
+        setTxt('ext', this.elExtra, `${extra.cadenceRpm ?? 0} RPM`);
+      } else {
+        const pitchDeg = Math.round(((extra.pitchRad ?? 0) * 180) / Math.PI);
+        const rollDeg = Math.round(((extra.rollRad ?? 0) * 180) / Math.PI);
+        setTxt('lGrade', this.elLabelGrade, '대지고도');
+        setTxt('grade', this.elGrade, `${Math.max(0, extra.agl ?? 0).toFixed(0)} m`);
+        if (this.lastTextCache['gCol'] !== '#c084fc') {
+          this.lastTextCache['gCol'] = '#c084fc';
+          this.elGrade.style.color = '#c084fc';
+        }
+        setTxt('lPwr', this.elLabelPower, '피치 / 뱅크');
+        setTxt('pwr', this.elPower, `${pitchDeg >= 0 ? '+' : ''}${pitchDeg}° / ${rollDeg}°`);
+        setTxt('lExt', this.elLabelExtra, '고도계');
+        setTxt('ext', this.elExtra, `ASL ${Math.round(y)}m`);
+        this.elAttHorizon.style.transform = `translateY(${Math.max(-18, Math.min(18, -pitchDeg * 0.55))}px) rotate(${-rollDeg}deg)`;
+      }
+
+      if (window.innerWidth > 860 || this.elMinimapPanel.classList.contains('mobile-open')) {
+        this.drawMinimap(x, z, headingRad, mode);
+        this.drawElevProfile(x, z);
+      }
     }
 
-    // Update Minimap & Elevation Profile
-    this.drawMinimap(x, z, headingRad, mode);
-    this.drawElevProfile(x, z);
-
-    // Project 3D Landmark Pins
+    // Project 3D Landmark Pins using GPU-composited translate3d (zero layout reflow!)
     if (this.pinsEnabled) {
+      const doPinDist = this.lastPinDistTick >= 0.1;
+      if (doPinDist) this.lastPinDistTick = 0;
       const vw = window.innerWidth;
       const vh = window.innerHeight;
       const proj = new THREE.Vector3();
@@ -651,9 +732,10 @@ export class HudController {
           continue;
         }
         pin.el.style.opacity = dist < 4000 ? '0.95' : '0.72';
-        pin.el.style.left = `${sx}px`;
-        pin.el.style.top = `${sy}px`;
-        pin.distEl.textContent = dist >= 1000 ? `${(dist / 1000).toFixed(1)}km` : `${Math.round(dist)}m`;
+        pin.el.style.transform = `translate3d(${sx.toFixed(1)}px, ${sy.toFixed(1)}px, 0) translate(-50%, -100%)`;
+        if (doPinDist) {
+          pin.distEl.textContent = dist >= 1000 ? `${(dist / 1000).toFixed(1)}km` : `${Math.round(dist)}m`;
+        }
       }
     }
   }

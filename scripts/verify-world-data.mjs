@@ -20,6 +20,8 @@ const bBuf = fs.readFileSync(path.join(DATA_DIR, 'buildings.bin'));
 const smStat = fs.statSync(path.join(DATA_DIR, 'stores_and_meta.json'));
 const sm = JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'stores_and_meta.json'), 'utf8'));
 const orthoStat = fs.statSync(path.join(DATA_DIR, 'aerial_ortho.jpg'));
+const ortho2kStat = fs.statSync(path.join(DATA_DIR, 'aerial_ortho_2k.jpg'));
+const searchStat = fs.statSync(path.join(DATA_DIR, 'search_index.json'));
 
 const toWorld = (lat, lon) => [
   (lon - meta.originLon) * meta.metersPerDegLon,
@@ -47,6 +49,7 @@ check('Namsan summit DEM', sampleTerrain(37.5512, 126.9882) >= 240, `${sampleTer
 check('Nodeulseom DEM', sampleTerrain(37.5176, 126.9562) >= 13 && sampleTerrain(37.5176, 126.9562) <= 20, `${sampleTerrain(37.5176, 126.9562).toFixed(1)}m`);
 check('Han River channel floor DEM', sampleTerrain(37.5178, 126.9522) < 5.0, `${sampleTerrain(37.5178, 126.9522).toFixed(1)}m`);
 check('aerial_ortho.jpg size', orthoStat.size > 500000, `${(orthoStat.size / 1024 / 1024).toFixed(2)} MB`);
+check('aerial_ortho_2k.jpg size', ortho2kStat.size >= 300000 && ortho2kStat.size <= 2.5 * 1024 * 1024, `${(ortho2kStat.size / 1024 / 1024).toFixed(2)} MB`);
 
 const magic = bBuf.toString('ascii', 0, 4);
 const ver = bBuf.readUInt32LE(4);
@@ -82,7 +85,11 @@ for (const c of vectors.courses) {
 
 const requiredNames = ['상도동', '흑석동', '노량진', '노들섬', '이촌동', '용산역', '남산'];
 const missing = requiredNames.filter((q) => !searchIdx.some((it) => it.name.includes(q)));
-check('search_index.json coverage', searchIdx.length >= 25000 && missing.length === 0, `total=${searchIdx.length}, missing=${missing.join(',') || 'none'}`);
+check(
+  'search_index.json coverage',
+  searchIdx.length >= 3000 && searchStat.size < 1.5 * 1024 * 1024 && (searchIdx.length + sCount) >= 40000 && missing.length === 0,
+  `core=${searchIdx.length} (${(searchStat.size / 1024).toFixed(0)} KB), core+stores=${searchIdx.length + sCount}, missing=${missing.join(',') || 'none'}`
+);
 
 if (failed) {
   console.error('\nDATA VERIFICATION FAILED!');

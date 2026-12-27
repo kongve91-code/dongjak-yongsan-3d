@@ -1,6 +1,6 @@
 {
   "version": "2.0.0",
-  "generatedAt": "2026-12-27T06:21:44.177Z",
+  "generatedAt": "2026-12-27T06:34:54.095Z",
   "originLat": 37.5176,
   "originLon": 126.958,
   "minLat": 37.474,
@@ -30,7 +30,7 @@
     "roadCount": 1565,
     "stationCount": 76,
     "bikeRentalCount": 450,
-    "searchIndexCount": 52291
+    "searchIndexCount": 52608
   },
   "sources": [
     "AWS Open Data Terrarium DEM (z=15)",

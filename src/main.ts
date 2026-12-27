@@ -27,6 +27,8 @@ import { SoundEngine } from './sim/SoundEngine';
 import { HudController } from './ui/HudController';
 import { TouchController } from './ui/TouchController';
 
+type QualityMode = 'eco' | 'high';
+
 declare global {
   interface Window {
     __SIM_DEBUG__?: {
@@ -41,6 +43,9 @@ declare global {
       inspectBuilding: (bIdx: number) => Record<string, unknown>;
       inspectNearestShopBuilding: () => Record<string, unknown>;
       getStoreStats: () => Record<string, unknown>;
+      waitForFullLoad: () => Promise<Record<string, unknown>>;
+      getPerfStats: () => Record<string, unknown>;
+      clickAtNormalized: (nx: number, ny: number) => number;
     };
   }
 }
@@ -50,6 +55,62 @@ function setLoading(pct: number, msg: string) {
   const st = document.getElementById('loading-status');
   if (fill) fill.style.width = `${Math.max(4, Math.min(100, pct))}%`;
   if (st) st.textContent = msg;
+}
+
+const nextPaint = () =>
+  new Promise<void>((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (!done) {
+        done = true;
+        resolve();
+      }
+    };
+    requestAnimationFrame(() => setTimeout(finish, 0));
+    setTimeout(finish, 32);
+  });
+
+async function loadTextureFast(url: string): Promise<THREE.Texture> {
+  if (typeof createImageBitmap === 'function') {
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(`HTTP ${res.status} for ${url}`);
+    const blob = await res.blob();
+    const bitmap = await createImageBitmap(blob, { imageOrientation: 'flipY' });
+    const tex = new THREE.Texture(bitmap);
+    tex.needsUpdate = true;
+    return tex;
+  }
+  const loader = new THREE.TextureLoader();
+  return loader.loadAsync(url);
+}
+
+function createSafeRenderer(preferEco: boolean): THREE.WebGLRenderer {
+  try {
+    return new THREE.WebGLRenderer({
+      antialias: !preferEco,
+      powerPreference: 'default',
+      logarithmicDepthBuffer: false,
+    });
+  } catch {
+    return new THREE.WebGLRenderer({
+      antialias: false,
+      powerPreference: 'default',
+      logarithmicDepthBuffer: false,
+    });
+  }
+}
+
+function detectIntegratedGpu(renderer: THREE.WebGLRenderer): { isIntegrated: boolean; gpuName: string } {
+  try {
+    const gl = renderer.getContext();
+    const ext = gl.getExtension('WEBGL_debug_renderer_info');
+    const gpuName = ext ? String(gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) || '') : '';
+    const isLowGpu = /Intel|UHD|Iris|Radeon\(TM\) Graphics|Apple M1|Adreno|Mali|SwiftShader|Basic Render/i.test(gpuName);
+    const lowCores = (navigator.hardwareConcurrency || 4) <= 6;
+    return { isIntegrated: isLowGpu || lowCores, gpuName };
+  } catch {
+    return { isIntegrated: true, gpuName: 'unknown' };
+  }
 }
 
 async function fetchLiveWeather(): Promise<WeatherState> {
@@ -74,7 +135,6 @@ async function fetchLiveWeather(): Promise<WeatherState> {
     const speedKmh = Number(cur.wind_speed_10m ?? 8.0);
     const windSpeedMs = speedKmh / 3.6;
     const dirFromDeg = Number(cur.wind_direction_10m ?? 290);
-    // Meteorological direction is WHERE wind blows FROM; convert to blowing TO vector
     const toRad = ((dirFromDeg + 180) * Math.PI) / 180;
     const windVecX = Math.sin(toRad) * windSpeedMs;
     const windVecZ = -Math.cos(toRad) * windSpeedMs;
@@ -133,10 +193,9 @@ function createSkyDome(): {
       }
     `,
   });
-  const mesh = new THREE.Mesh(new THREE.SphereGeometry(18000, 32, 20), mat);
+  const mesh = new THREE.Mesh(new THREE.SphereGeometry(18000, 28, 16), mat);
 
-  // Twinkling stars for night theme
-  const sCount = 900;
+  const sCount = 720;
   const sPos = new Float32Array(sCount * 3);
   for (let i = 0; i < sCount; i++) {
     const theta = Math.random() * Math.PI * 2;
@@ -182,43 +241,68 @@ function createSkyDome(): {
 }
 
 async function boot() {
+  const bootT0 = performance.now();
   const dataUrl = (name: string) => `${import.meta.env.BASE_URL}data/${name}`;
 
-  setLoading(10, '월드 메타데이터 및 지형(DEM z15) 불러오는 중...');
-  const [meta, terrainAb] = await Promise.all([
+  const isMobileLike = window.innerWidth <= 860;
+  const preferEcoHint = isMobileLike || (navigator.hardwareConcurrency || 4) <= 6;
+
+  // Stage 1: Fast Core Open (~4.7 MB raw) + background streaming of ortho2k & stores_and_meta!
+  setLoading(12, '월드 메타데이터 및 지형(DEM) 불러오는 중...');
+  await nextPaint();
+
+  const ortho2kPromise = loadTextureFast(dataUrl('aerial_ortho_2k.jpg')).catch((err) => {
+    console.warn('aerial_ortho_2k load failed:', err);
+    return null;
+  });
+  const storesPromise = fetch(dataUrl('stores_and_meta.json'))
+    .then((r) => r.json() as Promise<StoresAndMeta>)
+    .catch((err) => {
+      console.warn('stores_and_meta load failed:', err);
+      return null;
+    });
+
+  const [meta, terrainAb, vectors, buildingsAb, searchItems] = await Promise.all([
     fetch(dataUrl('world_meta.json')).then((r) => r.json() as Promise<WorldMeta>),
     fetch(dataUrl('terrain.f32')).then((r) => r.arrayBuffer()),
+    fetch(dataUrl('world_vectors.json')).then((r) => r.json() as Promise<WorldVectors>),
+    fetch(dataUrl('buildings.bin')).then((r) => r.arrayBuffer()),
+    fetch(dataUrl('search_index.json')).then((r) => r.json() as Promise<SearchItem[]>),
   ]);
   const terrainGrid = new Float32Array(terrainAb);
 
-  setLoading(32, '위성 항공정사영상·Overture 3D 건물·전수 상가/건축물대장 로드 중...');
-  const texLoader = new THREE.TextureLoader();
-  const [orthoTex, buildingsAb, vectors, searchItems, storesMeta] = await Promise.all([
-    texLoader.loadAsync(dataUrl('aerial_ortho.jpg')),
-    fetch(dataUrl('buildings.bin')).then((r) => r.arrayBuffer()),
-    fetch(dataUrl('world_vectors.json')).then((r) => r.json() as Promise<WorldVectors>),
-    fetch(dataUrl('search_index.json')).then((r) => r.json() as Promise<SearchItem[]>),
-    fetch(dataUrl('stores_and_meta.json')).then((r) => r.json() as Promise<StoresAndMeta>),
-  ]);
+  setLoading(36, 'WebGL 렌더러 및 공간 충돌 격자 초기화 중...');
+  await nextPaint();
 
-  setLoading(64, '3D 공간 해시 및 수만 동 건물 청크 생성 중...');
-  const buildingData = parseBuildingsBinary(buildingsAb);
-  const sampler = new WorldSampler(meta, terrainGrid, vectors, buildingData);
-
-  // Renderer & Scene
   const root = document.getElementById('canvas-root')!;
-  const renderer = new THREE.WebGLRenderer({
-    antialias: true,
-    powerPreference: 'high-performance',
-    logarithmicDepthBuffer: false,
-  });
-  const isMobileLike = window.innerWidth <= 860 || navigator.maxTouchPoints > 1;
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, isMobileLike ? 1.35 : 1.75));
+  let renderer: THREE.WebGLRenderer;
+  try {
+    renderer = createSafeRenderer(preferEcoHint);
+  } catch {
+    setLoading(100, 'WebGL을 사용할 수 없습니다. 브라우저 설정에서 하드웨어 가속을 켜거나 최신 Chrome/Edge로 접속하세요.');
+    return;
+  }
+
+  const gpuInfo = detectIntegratedGpu(renderer);
+  let qualityMode: QualityMode = isMobileLike || gpuInfo.isIntegrated ? 'eco' : 'high';
+  let loaded4kOrtho = false;
+  let loading4kOrtho = false;
+
+  const getTargetDpr = (mode: QualityMode) => {
+    const dpr = window.devicePixelRatio || 1;
+    if (mode === 'eco') return Math.min(dpr, isMobileLike ? 1.15 : 1.2);
+    return Math.min(dpr, isMobileLike ? 1.35 : 1.5);
+  };
+
+  renderer.setPixelRatio(getTargetDpr(qualityMode));
   renderer.setSize(window.innerWidth, window.innerHeight);
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
   renderer.toneMappingExposure = 1.08;
   renderer.shadowMap.enabled = false;
   root.appendChild(renderer.domElement);
+
+  const buildingData = parseBuildingsBinary(buildingsAb);
+  const sampler = new WorldSampler(meta, terrainGrid, vectors, buildingData);
 
   const scene = new THREE.Scene();
   scene.fog = new THREE.FogExp2(0xd0e4f7, 0.00014);
@@ -226,7 +310,6 @@ async function boot() {
   const camera = new THREE.PerspectiveCamera(62, window.innerWidth / window.innerHeight, 0.8, 19000);
   scene.add(camera);
 
-  // Lighting
   const hemiLight = new THREE.HemisphereLight(0xdbeafe, 0x475569, 0.95);
   const sunLight = new THREE.DirectionalLight(0xfff6e5, 1.9);
   sunLight.position.set(-1800, 2600, 1400);
@@ -238,52 +321,44 @@ async function boot() {
   const sky = createSkyDome();
   scene.add(sky.mesh, sky.stars);
 
-  // Subtle performance telemetry for debug
-  let frameCount = 0;
-  let lastFpsSample = performance.now();
-  let currentFps = 0;
+  setLoading(48, '한강 5대 교량·랜드마크·자전거도로 배치 중...');
+  await nextPaint();
 
-  setLoading(82, '한강 5대 교량·랜드마크·자전거도로 배치 중...');
   const terrainAndWater = new TerrainAndWater(
     meta,
     terrainGrid,
-    orthoTex,
+    null,
     vectors,
     sampler,
-    renderer.capabilities.getMaxAnisotropy()
+    renderer.capabilities.getMaxAnisotropy(),
+    qualityMode === 'eco'
   );
-  const buildings = new BuildingRenderer(meta, buildingData);
   const bridgesAndLandmarks = new BridgesAndLandmarks(meta, vectors, sampler);
   const roadAndCourse = new RoadAndCourseRenderer(vectors, sampler);
 
-  let signboards: SignboardManager;
-  const openInspector = (bIdx: number) => {
-    if (bIdx < 0 || bIdx >= buildingData.count) {
-      buildings.highlightBuilding(-1);
-      hud.hideInspector();
-      return;
-    }
-    buildings.highlightBuilding(bIdx);
-    const sList = signboards.getStoresForBuilding(bIdx);
-    hud.showBuildingInspector(bIdx, buildingData, storesMeta, sList);
-  };
+  setLoading(56, '동작·용산 4.3만 동 3D 건물 청크 생성 중...');
+  await nextPaint();
 
-  signboards = new SignboardManager(storesMeta, isMobileLike, (bIdx, sIdx) => {
-    if (bIdx >= 0) {
-      openInspector(bIdx);
-    } else {
-      const [lat, lon] = worldToLatLon(meta, storesMeta.sX[sIdx], storesMeta.sZ[sIdx]);
-      teleportTo(lat, lon, 'bicycle');
-    }
-  });
+  const buildings = await BuildingRenderer.create(
+    meta,
+    buildingData,
+    (done, total) => {
+      setLoading(56 + Math.round((done / total) * 38), `3D 건물 청크 생성 중 (${done}/${total})...`);
+    },
+    nextPaint
+  );
 
   scene.add(
     terrainAndWater.group,
     buildings.group,
     bridgesAndLandmarks.group,
-    roadAndCourse.group,
-    signboards.group
+    roadAndCourse.group
   );
+
+  // Stage 2 refs (filled asynchronously without blocking first playable frame!)
+  let storesMeta: StoresAndMeta | null = null;
+  let signboards: SignboardManager | null = null;
+  let bootStage2Ms = 0;
 
   // Avatars & Controllers
   const bikeAvatar = new BikeAvatar();
@@ -310,16 +385,14 @@ async function boot() {
     isLive: false,
   };
 
-  // Start right on Hangang Bridge south arch (동작구 본동 -> 노들섬 -> 용산 -> 남산타워 조망!)
   const startLat = 37.5142;
   const startLon = 126.95694;
   const [sx, sz] = latLonToWorld(meta, startLat, startLon);
-  const startHeading = (19.5 * Math.PI) / 180; // Exact Hangang Bridge centerline bearing toward Nodeulseom & N Seoul Tower!
+  const startHeading = (19.5 * Math.PI) / 180;
   bikeCtrl.place(sx, sz, startHeading, sampler, 26);
   flightCtrl.place(sx, 145, sz + 180, startHeading, sampler);
   if (activeCourse) roadAndCourse.setCourse(activeCourse);
 
-  // Camera drag offsets + click/tap building picking (distinguishes drag vs tap < 7px!)
   let lookPointerId: number | null = null;
   let downPtrX = 0;
   let downPtrY = 0;
@@ -329,6 +402,25 @@ async function boot() {
   let camPitchOffset = 0;
   const raycaster = new THREE.Raycaster();
   const ndcPtr = new THREE.Vector2();
+
+  const openInspector = (bIdx: number) => {
+    if (bIdx < 0 || bIdx >= buildingData.count) {
+      buildings.highlightBuilding(-1);
+      hud.hideInspector();
+      return;
+    }
+    buildings.highlightBuilding(bIdx);
+    const sList = signboards ? signboards.getStoresForBuilding(bIdx) : [];
+    hud.showBuildingInspector(bIdx, buildingData, storesMeta, sList);
+  };
+
+  const pickAtNdc = (nx: number, ny: number): number => {
+    ndcPtr.set(nx, ny);
+    raycaster.setFromCamera(ndcPtr, camera);
+    const o = raycaster.ray.origin;
+    const d = raycaster.ray.direction;
+    return sampler.pickBuildingByRay(o.x, o.y, o.z, d.x, d.y, d.z, 2600);
+  };
 
   const domCanvas = renderer.domElement;
   domCanvas.addEventListener('pointerdown', (e) => {
@@ -355,17 +447,32 @@ async function boot() {
     lookPointerId = null;
     if (movedPx < 7) {
       const rect = domCanvas.getBoundingClientRect();
-      ndcPtr.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
-      ndcPtr.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
-      raycaster.setFromCamera(ndcPtr, camera);
-      const picked = buildings.pickBuilding(raycaster);
-      openInspector(picked);
+      const nx = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+      const ny = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+      openInspector(pickAtNdc(nx, ny));
     }
   };
   window.addEventListener('pointerup', endLook);
   window.addEventListener('pointercancel', endLook);
 
-  // Theme manager
+  const applyQualityMode = (next: QualityMode) => {
+    qualityMode = next;
+    renderer.setPixelRatio(getTargetDpr(qualityMode));
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    hud.setQualityUI(qualityMode);
+    if (next === 'high' && !loaded4kOrtho && !loading4kOrtho) {
+      loading4kOrtho = true;
+      loadTextureFast(dataUrl('aerial_ortho.jpg'))
+        .then((tex) => {
+          loaded4kOrtho = true;
+          terrainAndWater.setAerialTexture(tex);
+        })
+        .catch(() => {
+          loading4kOrtho = false;
+        });
+    }
+  };
+
   const applyTheme = (theme: ThemeId) => {
     currentTheme = theme;
     sky.updateTheme(theme);
@@ -416,7 +523,7 @@ async function boot() {
     buildings.applyTheme(theme);
     bridgesAndLandmarks.applyTheme(theme);
     roadAndCourse.applyTheme(theme);
-    signboards.applyTheme(theme);
+    signboards?.applyTheme(theme);
     bikeAvatar.setNightMode(theme === 'night', theme === 'sunset');
     hud.setActiveTheme(theme);
   };
@@ -434,7 +541,7 @@ async function boot() {
     }
   );
 
-  // Mode switching (keeps exact horizontal position!)
+  let camInit = false;
   const setMode = (next: SimMode) => {
     if (simMode === next) return;
     if (next === 'flight') {
@@ -462,7 +569,12 @@ async function boot() {
     altY?: number
   ) => {
     const [tx, tz] = latLonToWorld(meta, lat, lon);
-    const hRad = headingDeg !== undefined ? (headingDeg * Math.PI) / 180 : simMode === 'bicycle' ? bikeCtrl.heading : flightCtrl.heading;
+    const hRad =
+      headingDeg !== undefined
+        ? (headingDeg * Math.PI) / 180
+        : simMode === 'bicycle'
+          ? bikeCtrl.heading
+          : flightCtrl.heading;
     const m = targetMode ?? simMode;
     bikeCtrl.place(tx, tz, hRad, sampler, 45);
     const gY = sampler.sampleTerrain(tx, tz);
@@ -472,6 +584,7 @@ async function boot() {
     camPitchOffset = 0;
     camInit = false;
     const loc = sampler.lookupLocation(tx, tz);
+    lastLoc = loc;
     hud.resetCrossingToast(loc.district);
     hud.setModeUI(simMode, flightCtrl.subMode, bikeCtrl.cameraMode, bikeCtrl.autoGear);
     touchCtrl.setModeLabels(simMode, flightCtrl.subMode);
@@ -514,8 +627,14 @@ async function boot() {
       return next;
     },
     onToggleSigns: () => {
+      if (!signboards) return true;
       const next = !signboards.isEnabled();
       signboards.setEnabled(next);
+      return next;
+    },
+    onToggleQuality: () => {
+      const next: QualityMode = qualityMode === 'eco' ? 'high' : 'eco';
+      applyQualityMode(next);
       return next;
     },
     onFocusBuilding: (bIdx, mode) => {
@@ -526,12 +645,12 @@ async function boot() {
       openInspector(bIdx);
     },
     onFocusStore: (sIdx) => {
-      const sx = storesMeta.sX[sIdx];
-      const sz = storesMeta.sZ[sIdx];
+      if (!storesMeta) return;
+      const stX = storesMeta.sX[sIdx];
+      const stZ = storesMeta.sZ[sIdx];
       const yawRad = (storesMeta.sYaw[sIdx] * Math.PI) / 180;
-      // Stand right in front of the signboard facing it!
-      const standX = sx + Math.sin(yawRad) * 14;
-      const standZ = sz - Math.cos(yawRad) * 14;
+      const standX = stX + Math.sin(yawRad) * 14;
+      const standZ = stZ - Math.cos(yawRad) * 14;
       const faceDeg = (((yawRad + Math.PI) * 180) / Math.PI + 360) % 360;
       const [lat, lon] = worldToLatLon(meta, standX, standZ);
       teleportTo(lat, lon, 'bicycle', faceDeg);
@@ -545,6 +664,7 @@ async function boot() {
 
   hud.setActiveCourse(activeCourse);
   hud.setModeUI(simMode, flightCtrl.subMode, bikeCtrl.cameraMode, bikeCtrl.autoGear);
+  hud.setQualityUI(qualityMode);
   touchCtrl.setModeLabels(simMode, flightCtrl.subMode);
   hud.setWeather(weather);
   applyTheme('aerial');
@@ -613,29 +733,25 @@ async function boot() {
   window.addEventListener('resize', () => {
     camera.aspect = window.innerWidth / window.innerHeight;
     camera.updateProjectionMatrix();
+    renderer.setPixelRatio(getTargetDpr(qualityMode));
     renderer.setSize(window.innerWidth, window.innerHeight);
   });
 
-  // Live Open-Meteo Seoul weather update (non-blocking)
   fetchLiveWeather().then((w) => {
     weather = w;
     hud.setWeather(w);
   });
 
-  // Ready! Hide loading screen
-  setLoading(100, '준비 완료!');
-  const overlay = document.getElementById('loading-overlay')!;
-  const hudRoot = document.getElementById('hud-root')!;
-  hudRoot.classList.remove('hidden');
-  setTimeout(() => {
-    overlay.classList.add('fade-out');
-    setTimeout(() => overlay.remove(), 480);
-  }, 180);
-
-  // Camera smoothing state
   const camPosSmooth = new THREE.Vector3();
   const camLookSmooth = new THREE.Vector3();
-  let camInit = false;
+  let lastLoc = sampler.lookupLocation(bikeCtrl.x, bikeCtrl.z);
+  let locAccum = 0;
+
+  let frameCount = 0;
+  let lastFpsSample = performance.now();
+  let currentFps = 0;
+  let lowFpsStreak = 0;
+  let autoDowngraded = false;
 
   const getState = () => {
     const x = simMode === 'bicycle' ? bikeCtrl.x : flightCtrl.x;
@@ -663,90 +779,19 @@ async function boot() {
       surfaceName: simMode === 'bicycle' ? bikeCtrl.surfaceName : '서울 상공',
       onBridgeId: simMode === 'bicycle' ? bikeCtrl.onBridgeId : null,
       buildingCount: meta.stats.buildingCount,
+      storesLoaded: storesMeta !== null,
+      qualityMode,
       fps: currentFps,
     };
   };
 
-  window.__SIM_DEBUG__ = {
-    getState,
-    setMode,
-    setTheme: applyTheme,
-    selectCourse,
-    teleportTo,
-    setCameraOffsets: (yaw: number, pitch: number) => {
-      camYawOffset = yaw;
-      camPitchOffset = pitch;
-    },
-    stepInput: async (action: string, durationMs = 1500) => {
-      const mapping: Record<string, string[]> = {
-        forward: ['KeyW'],
-        sprint: ['KeyW', 'ShiftLeft'],
-        left: ['KeyW', 'KeyA'],
-        right: ['KeyW', 'KeyD'],
-        boost: ['ShiftLeft'],
-        up: ['Space'],
-        down: ['KeyC'],
-      };
-      const codes = mapping[action] || [];
-      codes.forEach((c) => synthKeys.add(c));
-      await new Promise((r) => setTimeout(r, durationMs));
-      codes.forEach((c) => synthKeys.delete(c));
-      return getState();
-    },
-    simulateSteps: () => getState(),
-    inspectBuilding: (bIdx: number) => {
-      openInspector(bIdx);
-      return {
-        bIdx,
-        name: storesMeta.bName[bIdx] || '',
-        road: storesMeta.bRoad[bIdx] >= 0 ? storesMeta.roads[storesMeta.bRoad[bIdx]] : '',
-        roadNo: storesMeta.bRoadNo[bIdx] || '',
-        floors: buildingData.groundFloors[bIdx],
-        usage: storesMeta.bUsage[bIdx] >= 0 ? storesMeta.usages[storesMeta.bUsage[bIdx]] : '',
-        storeCount: signboards.getStoresForBuilding(bIdx).length,
-      };
-    },
-    inspectNearestShopBuilding: () => {
-      const px = simMode === 'bicycle' ? bikeCtrl.x : flightCtrl.x;
-      const pz = simMode === 'bicycle' ? bikeCtrl.z : flightCtrl.z;
-      let bestSi = -1, bestD2 = Infinity;
-      for (let i = 0; i < storesMeta.sName.length; i++) {
-        if (storesMeta.sBld[i] < 0) continue;
-        const d2 = (storesMeta.sX[i] - px) ** 2 + (storesMeta.sZ[i] - pz) ** 2;
-        if (d2 < bestD2) { bestD2 = d2; bestSi = i; }
-      }
-      if (bestSi < 0) return { found: false };
-      const bi = storesMeta.sBld[bestSi];
-      openInspector(bi);
-      return {
-        found: true,
-        bIdx: bi,
-        storeName: storesMeta.sName[bestSi],
-        distM: Number(Math.sqrt(bestD2).toFixed(1)),
-        bldName: storesMeta.bName[bi] || '',
-        road: storesMeta.bRoad[bi] >= 0 ? storesMeta.roads[storesMeta.bRoad[bi]] : '',
-        roadNo: storesMeta.bRoadNo[bi] || '',
-        floors: buildingData.groundFloors[bi],
-        usage: storesMeta.bUsage[bi] >= 0 ? storesMeta.usages[storesMeta.bUsage[bi]] : '',
-        bldStores: signboards.getStoresForBuilding(bi).length,
-      };
-    },
-    getStoreStats: () => ({
-      totalStores: storesMeta.sName.length,
-      visibleSigns: signboards.getVisibleSignCount(),
-      registryMatched: meta.stats.registryMatchedCount ?? 0,
-      searchIndexCount: searchItems.length,
-    }),
-  };
-
-  // Main Animation Loop
   let lastTime = performance.now();
   let elapsed = 0;
 
   function stepFrame(dt: number, doRender = true) {
     elapsed += dt;
+    locAccum += dt;
 
-    // Gentle auto-return for camera yaw offset if not dragging in bike mode
     if (lookPointerId === null && simMode === 'bicycle' && Math.abs(camYawOffset) > 0.001) {
       camYawOffset *= Math.max(0, 1 - dt * 1.4);
     }
@@ -778,7 +823,6 @@ async function boot() {
         bikeAvatar
       );
 
-      // Update camera (3rd-person dynamic chase OR 1st-person handlebar cockpit!)
       if (bikeCtrl.cameraMode === 'cockpit') {
         const headX = bikeCtrl.x;
         const headY = bikeCtrl.y + 1.58;
@@ -810,7 +854,6 @@ async function boot() {
           camPosSmooth.lerp(targetPos, Math.min(1, dt * 10));
           camLookSmooth.lerp(lookTarget, Math.min(1, dt * 12));
         }
-        // Prevent camera dipping below terrain
         const camGround = sampler.sampleTerrain(camPosSmooth.x, camPosSmooth.z);
         if (camPosSmooth.y < camGround + 1.2) camPosSmooth.y = camGround + 1.2;
         camera.position.copy(camPosSmooth);
@@ -821,7 +864,10 @@ async function boot() {
       }
 
       if (doRender) {
-        const loc = sampler.lookupLocation(bikeCtrl.x, bikeCtrl.z);
+        if (locAccum >= 0.085) {
+          locAccum = 0;
+          lastLoc = sampler.lookupLocation(bikeCtrl.x, bikeCtrl.z);
+        }
         hud.updateFrame(
           dt,
           'bicycle',
@@ -830,8 +876,8 @@ async function boot() {
           bikeCtrl.z,
           bikeCtrl.heading,
           bikeCtrl.speed,
-          loc.district,
-          loc.dong,
+          lastLoc.district,
+          lastLoc.dong,
           bikeCtrl.surfaceName,
           {
             slopePct: bikeCtrl.slopeGrade * 100,
@@ -906,7 +952,10 @@ async function boot() {
       }
 
       if (doRender) {
-        const loc = sampler.lookupLocation(flightCtrl.x, flightCtrl.z);
+        if (locAccum >= 0.085) {
+          locAccum = 0;
+          lastLoc = sampler.lookupLocation(flightCtrl.x, flightCtrl.z);
+        }
         const groundY = sampler.sampleTerrain(flightCtrl.x, flightCtrl.z);
         hud.updateFrame(
           dt,
@@ -916,8 +965,8 @@ async function boot() {
           flightCtrl.z,
           flightCtrl.heading,
           flightCtrl.speed,
-          loc.district,
-          loc.dong,
+          lastLoc.district,
+          lastLoc.dong,
           flightCtrl.subMode === 'glider' ? '글라이더 비행' : '자유 호버 드론',
           {
             pitchRad: flightCtrl.pitch,
@@ -930,31 +979,102 @@ async function boot() {
       sound.update(dt, flightCtrl.speed, 'flight', false, isDown('ShiftLeft'));
     }
 
-    // Sky dome follows camera horizontally so horizon never clips
     sky.mesh.position.set(camera.position.x, 0, camera.position.z);
     sky.stars.position.set(camera.position.x, 0, camera.position.z);
 
     terrainAndWater.update(elapsed);
     bridgesAndLandmarks.update(dt, elapsed);
     roadAndCourse.update(elapsed);
-    signboards.update(
-      elapsed,
-      simMode === 'bicycle' ? bikeCtrl.x : flightCtrl.x,
-      simMode === 'bicycle' ? bikeCtrl.y : flightCtrl.y,
-      simMode === 'bicycle' ? bikeCtrl.z : flightCtrl.z,
-      camera,
-      simMode === 'flight'
-    );
+    if (signboards) {
+      signboards.update(
+        elapsed,
+        simMode === 'bicycle' ? bikeCtrl.x : flightCtrl.x,
+        simMode === 'bicycle' ? bikeCtrl.y : flightCtrl.y,
+        simMode === 'bicycle' ? bikeCtrl.z : flightCtrl.z,
+        camera,
+        simMode === 'flight'
+      );
+    }
 
     if (doRender) {
       renderer.render(scene, camera);
     }
   }
 
-  // Expose deterministic simulateSteps on debug bridge
-  const prevDebug = window.__SIM_DEBUG__!;
+  // Render first playable frame immediately!
+  stepFrame(1 / 60, true);
+  const bootStage1Ms = Math.round(performance.now() - bootT0);
+
+  setLoading(100, '준비 완료!');
+  const overlay = document.getElementById('loading-overlay')!;
+  const hudRoot = document.getElementById('hud-root')!;
+  hudRoot.classList.remove('hidden');
+  setTimeout(() => {
+    overlay.classList.add('fade-out');
+    setTimeout(() => overlay.remove(), 420);
+  }, 120);
+
+  // Stage 2: Seamless background attachment of 2K satellite ortho + 45k stores & signboards
+  ortho2kPromise.then((tex) => {
+    if (tex && !loaded4kOrtho) {
+      terrainAndWater.setAerialTexture(tex);
+    }
+  });
+
+  storesPromise.then((sm) => {
+    if (!sm) return;
+    storesMeta = sm;
+    signboards = new SignboardManager(sm, isMobileLike, qualityMode === 'eco', (bIdx, sIdx) => {
+      if (bIdx >= 0) {
+        openInspector(bIdx);
+      } else {
+        const [lat, lon] = worldToLatLon(meta, sm.sX[sIdx], sm.sZ[sIdx]);
+        teleportTo(lat, lon, 'bicycle');
+      }
+    });
+    signboards.applyTheme(currentTheme);
+    scene.add(signboards.group);
+    hud.setStoresMeta(sm);
+    const activeBld = hud.getInspectedBuildingIdx();
+    if (activeBld >= 0) openInspector(activeBld);
+    bootStage2Ms = Math.round(performance.now() - bootT0);
+  });
+
+  const getStoreStats = () => ({
+    totalStores: storesMeta ? storesMeta.sName.length : 0,
+    visibleSigns: signboards ? signboards.getVisibleSignCount() : 0,
+    registryMatched: meta.stats.registryMatchedCount ?? 0,
+    searchIndexCount: searchItems.length + (storesMeta ? storesMeta.sName.length : 0),
+    coreSearchCount: searchItems.length,
+    storesLoaded: storesMeta !== null,
+  });
+
   window.__SIM_DEBUG__ = {
-    ...prevDebug,
+    getState,
+    setMode,
+    setTheme: applyTheme,
+    selectCourse,
+    teleportTo,
+    setCameraOffsets: (yaw: number, pitch: number) => {
+      camYawOffset = yaw;
+      camPitchOffset = pitch;
+    },
+    stepInput: async (action: string, durationMs = 1500) => {
+      const mapping: Record<string, string[]> = {
+        forward: ['KeyW'],
+        sprint: ['KeyW', 'ShiftLeft'],
+        left: ['KeyW', 'KeyA'],
+        right: ['KeyW', 'KeyD'],
+        boost: ['ShiftLeft'],
+        up: ['Space'],
+        down: ['KeyC'],
+      };
+      const codes = mapping[action] || [];
+      codes.forEach((c) => synthKeys.add(c));
+      await new Promise((r) => setTimeout(r, durationMs));
+      codes.forEach((c) => synthKeys.delete(c));
+      return getState();
+    },
     simulateSteps: (action: string, steps = 240, fixedDt = 1 / 60) => {
       const mapping: Record<string, string[]> = {
         forward: ['KeyW'],
@@ -973,6 +1093,66 @@ async function boot() {
       codes.forEach((c) => synthKeys.delete(c));
       return getState();
     },
+    inspectBuilding: (bIdx: number) => {
+      openInspector(bIdx);
+      return {
+        bIdx,
+        name: storesMeta?.bName[bIdx] || '',
+        road: storesMeta && storesMeta.bRoad[bIdx] >= 0 ? storesMeta.roads[storesMeta.bRoad[bIdx]] : '',
+        roadNo: storesMeta?.bRoadNo[bIdx] || '',
+        floors: buildingData.groundFloors[bIdx],
+        usage: storesMeta && storesMeta.bUsage[bIdx] >= 0 ? storesMeta.usages[storesMeta.bUsage[bIdx]] : '',
+        storeCount: signboards ? signboards.getStoresForBuilding(bIdx).length : 0,
+      };
+    },
+    inspectNearestShopBuilding: () => {
+      if (!storesMeta) return { found: false, reason: 'stores_loading' };
+      const px = simMode === 'bicycle' ? bikeCtrl.x : flightCtrl.x;
+      const pz = simMode === 'bicycle' ? bikeCtrl.z : flightCtrl.z;
+      let bestSi = -1, bestD2 = Infinity;
+      for (let i = 0; i < storesMeta.sName.length; i++) {
+        if (storesMeta.sBld[i] < 0) continue;
+        const d2 = (storesMeta.sX[i] - px) ** 2 + (storesMeta.sZ[i] - pz) ** 2;
+        if (d2 < bestD2) { bestD2 = d2; bestSi = i; }
+      }
+      if (bestSi < 0) return { found: false };
+      const bi = storesMeta.sBld[bestSi];
+      openInspector(bi);
+      return {
+        found: true,
+        bIdx: bi,
+        storeName: storesMeta.sName[bestSi],
+        distM: Number(Math.sqrt(bestD2).toFixed(1)),
+        bldName: storesMeta.bName[bi] || '',
+        road: storesMeta.bRoad[bi] >= 0 ? storesMeta.roads[storesMeta.bRoad[bi]] : '',
+        roadNo: storesMeta.bRoadNo[bi] || '',
+        floors: buildingData.groundFloors[bi],
+        usage: storesMeta.bUsage[bi] >= 0 ? storesMeta.usages[storesMeta.bUsage[bi]] : '',
+        bldStores: signboards ? signboards.getStoresForBuilding(bi).length : 0,
+      };
+    },
+    getStoreStats,
+    waitForFullLoad: async () => {
+      await Promise.all([ortho2kPromise, storesPromise]);
+      await nextPaint();
+      return getStoreStats();
+    },
+    getPerfStats: () => ({
+      drawCalls: renderer.info.render.calls,
+      triangles: renderer.info.render.triangles,
+      geometries: renderer.info.memory.geometries,
+      textures: renderer.info.memory.textures,
+      pixelRatio: Number(renderer.getPixelRatio().toFixed(2)),
+      qualityMode,
+      gpuName: gpuInfo.gpuName,
+      bootStage1Ms,
+      bootStage2Ms,
+    }),
+    clickAtNormalized: (nx: number, ny: number) => {
+      const bi = pickAtNdc(nx, ny);
+      openInspector(bi);
+      return bi;
+    },
   };
 
   function animate(now: number) {
@@ -984,6 +1164,20 @@ async function boot() {
       currentFps = Number(((frameCount * 1000) / (now - lastFpsSample)).toFixed(1));
       frameCount = 0;
       lastFpsSample = now;
+
+      // Adaptive FPS governor (ignores occluded <=5 FPS background tab throttling!)
+      if (!autoDowngraded && !document.hidden && elapsed > 2.5 && currentFps > 5 && currentFps < 38) {
+        lowFpsStreak++;
+        if (lowFpsStreak >= 3) {
+          autoDowngraded = true;
+          qualityMode = 'eco';
+          hud.setQualityUI('eco');
+          renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 0.95));
+          renderer.setSize(window.innerWidth, window.innerHeight);
+        }
+      } else {
+        lowFpsStreak = 0;
+      }
     }
     stepFrame(dt, true);
   }

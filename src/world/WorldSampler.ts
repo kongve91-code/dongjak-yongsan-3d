@@ -20,16 +20,8 @@ interface DeckSeg {
   name: string;
 }
 
-interface BldCollider {
-  minX: number;
-  maxX: number;
-  minZ: number;
-  maxZ: number;
-  cx: number;
-  cz: number;
-  radius: number;
-  baseY: number;
-  topY: number;
+function packCellKey(gx: number, gz: number): number {
+  return ((gz + 2048) << 12) | ((gx + 2048) & 0xfff);
 }
 
 function pointInRing(x: number, z: number, ring: [number, number][]): boolean {
@@ -43,18 +35,50 @@ function pointInRing(x: number, z: number, ring: [number, number][]): boolean {
   return inside;
 }
 
+function pointInFlatRing(
+  x: number,
+  z: number,
+  verts: Float32Array,
+  vStart: number,
+  vCount: number
+): boolean {
+  let inside = false;
+  for (let i = 0, j = vCount - 1; i < vCount; j = i++) {
+    const xi = verts[(vStart + i) * 2];
+    const zi = verts[(vStart + i) * 2 + 1];
+    const xj = verts[(vStart + j) * 2];
+    const zj = verts[(vStart + j) * 2 + 1];
+    const intersect = (zi > z) !== (zj > z) && x < ((xj - xi) * (z - zi)) / (zj - zi + 1e-12) + xi;
+    if (intersect) inside = !inside;
+  }
+  return inside;
+}
+
 export class WorldSampler {
   readonly meta: WorldMeta;
   readonly terrain: Float32Array;
   readonly vectors: WorldVectors;
+  readonly buildings: BuildingFootprintData;
 
-  private readonly deckGrid = new Map<string, DeckSeg[]>();
+  private readonly deckGrid = new Map<number, DeckSeg[]>();
   private readonly deckCellSize = 60;
 
-  private readonly bldGrid = new Map<string, BldCollider[]>();
-  private readonly bldCellSize = 28;
+  // Zero-GC flat typed-array CSR spatial grid for 42k+ buildings
+  private readonly bldCellSize = 32;
+  private readonly bldOriginX: number;
+  private readonly bldOriginZ: number;
+  private readonly bldGridW: number;
+  private readonly bldGridH: number;
+  private readonly bldMinX: Float32Array;
+  private readonly bldMaxX: Float32Array;
+  private readonly bldMinZ: Float32Array;
+  private readonly bldMaxZ: Float32Array;
+  private readonly bldCellStart: Uint32Array;
+  private readonly bldCellItems: Uint32Array;
+  private readonly pickStamp: Uint32Array;
+  private pickTick = 1;
 
-  private readonly cycleGrid = new Map<string, [number, number, number, number, string][]>();
+  private readonly cycleGrid = new Map<number, [number, number, number, number, string][]>();
   private readonly cycleCellSize = 50;
 
   private readonly djBounds: [number, number, number, number][];
@@ -70,8 +94,9 @@ export class WorldSampler {
     this.meta = meta;
     this.terrain = terrain;
     this.vectors = vectors;
+    this.buildings = buildings;
 
-    // Index bridge & ramp deck segments into spatial hash
+    // Index bridge & ramp deck segments into integer-keyed spatial hash
     for (const br of vectors.bridges) {
       if (br.deckType === 'rail') continue;
       this.indexBridge(br);
@@ -88,7 +113,7 @@ export class WorldSampler {
         const gz1 = Math.floor(Math.max(z1, z2) / this.cycleCellSize);
         for (let gz = gz0; gz <= gz1; gz++) {
           for (let gx = gx0; gx <= gx1; gx++) {
-            const k = `${gx}_${gz}`;
+            const k = packCellKey(gx, gz);
             let arr = this.cycleGrid.get(k);
             if (!arr) { arr = []; this.cycleGrid.set(k, arr); }
             arr.push([x1, z1, x2, z2, cw.name || '자전거도로']);
@@ -97,13 +122,39 @@ export class WorldSampler {
       }
     }
 
-    // Index building colliders into 28m spatial hash
+    // Build flat two-pass CSR spatial index for building collision & analytical 2.5D ray picking
+    const bCount = buildings.count;
+    this.bldOriginX = meta.minX - 64;
+    this.bldOriginZ = meta.minZ - 64;
+    this.bldGridW = Math.ceil((meta.worldWidth + 128) / this.bldCellSize);
+    this.bldGridH = Math.ceil((meta.worldDepth + 128) / this.bldCellSize);
+    const numCells = this.bldGridW * this.bldGridH;
+
+    this.bldMinX = new Float32Array(bCount);
+    this.bldMaxX = new Float32Array(bCount);
+    this.bldMinZ = new Float32Array(bCount);
+    this.bldMaxZ = new Float32Array(bCount);
+    this.pickStamp = new Uint32Array(bCount);
+
+    const cellCounts = new Uint32Array(numCells);
     const verts = buildings.vertices;
-    for (let i = 0; i < buildings.count; i++) {
+    const invCell = 1 / this.bldCellSize;
+    const maxGX = this.bldGridW - 1;
+    const maxGZ = this.bldGridH - 1;
+    let totalRefs = 0;
+
+    // Pass 1: AABBs + cell counts
+    for (let i = 0; i < bCount; i++) {
       const start = buildings.vStart[i];
       const cnt = buildings.vCount[i];
+      if (cnt < 3) {
+        this.bldMinX[i] = 1e9;
+        this.bldMaxX[i] = -1e9;
+        this.bldMinZ[i] = 1e9;
+        this.bldMaxZ[i] = -1e9;
+        continue;
+      }
       let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
-      let sx = 0, sz = 0;
       for (let j = 0; j < cnt; j++) {
         const x = verts[(start + j) * 2];
         const z = verts[(start + j) * 2 + 1];
@@ -111,26 +162,49 @@ export class WorldSampler {
         if (x > maxX) maxX = x;
         if (z < minZ) minZ = z;
         if (z > maxZ) maxZ = z;
-        sx += x;
-        sz += z;
       }
-      const cx = sx / cnt;
-      const cz = sz / cnt;
-      const rad = Math.min(28, Math.max(2, Math.hypot(maxX - minX, maxZ - minZ) * 0.42));
-      const col: BldCollider = {
-        minX, maxX, minZ, maxZ, cx, cz, radius: rad,
-        baseY: buildings.baseY[i], topY: buildings.topY[i],
-      };
-      const gx0 = Math.floor(minX / this.bldCellSize);
-      const gx1 = Math.floor(maxX / this.bldCellSize);
-      const gz0 = Math.floor(minZ / this.bldCellSize);
-      const gz1 = Math.floor(maxZ / this.bldCellSize);
+      this.bldMinX[i] = minX;
+      this.bldMaxX[i] = maxX;
+      this.bldMinZ[i] = minZ;
+      this.bldMaxZ[i] = maxZ;
+
+      const gx0 = Math.max(0, Math.min(maxGX, Math.floor((minX - this.bldOriginX) * invCell)));
+      const gx1 = Math.max(0, Math.min(maxGX, Math.floor((maxX - this.bldOriginX) * invCell)));
+      const gz0 = Math.max(0, Math.min(maxGZ, Math.floor((minZ - this.bldOriginZ) * invCell)));
+      const gz1 = Math.max(0, Math.min(maxGZ, Math.floor((maxZ - this.bldOriginZ) * invCell)));
       for (let gz = gz0; gz <= gz1; gz++) {
+        const rowOff = gz * this.bldGridW;
         for (let gx = gx0; gx <= gx1; gx++) {
-          const k = `${gx}_${gz}`;
-          let arr = this.bldGrid.get(k);
-          if (!arr) { arr = []; this.bldGrid.set(k, arr); }
-          arr.push(col);
+          cellCounts[rowOff + gx]++;
+          totalRefs++;
+        }
+      }
+    }
+
+    // Prefix sum into CSR start offsets
+    this.bldCellStart = new Uint32Array(numCells + 1);
+    let running = 0;
+    for (let c = 0; c < numCells; c++) {
+      this.bldCellStart[c] = running;
+      running += cellCounts[c];
+    }
+    this.bldCellStart[numCells] = running;
+
+    // Pass 2: Fill flat item array
+    this.bldCellItems = new Uint32Array(totalRefs);
+    const cursor = new Uint32Array(this.bldCellStart.subarray(0, numCells));
+    for (let i = 0; i < bCount; i++) {
+      const minX = this.bldMinX[i];
+      if (minX > this.bldMaxX[i]) continue;
+      const gx0 = Math.max(0, Math.min(maxGX, Math.floor((minX - this.bldOriginX) * invCell)));
+      const gx1 = Math.max(0, Math.min(maxGX, Math.floor((this.bldMaxX[i] - this.bldOriginX) * invCell)));
+      const gz0 = Math.max(0, Math.min(maxGZ, Math.floor((this.bldMinZ[i] - this.bldOriginZ) * invCell)));
+      const gz1 = Math.max(0, Math.min(maxGZ, Math.floor((this.bldMaxZ[i] - this.bldOriginZ) * invCell)));
+      for (let gz = gz0; gz <= gz1; gz++) {
+        const rowOff = gz * this.bldGridW;
+        for (let gx = gx0; gx <= gx1; gx++) {
+          const ci = rowOff + gx;
+          this.bldCellItems[cursor[ci]++] = i;
         }
       }
     }
@@ -175,7 +249,7 @@ export class WorldSampler {
       const gz1 = Math.floor((Math.max(a[2], b[2]) + pad) / this.deckCellSize);
       for (let gz = gz0; gz <= gz1; gz++) {
         for (let gx = gx0; gx <= gx1; gx++) {
-          const k = `${gx}_${gz}`;
+          const k = packCellKey(gx, gz);
           let arr = this.deckGrid.get(k);
           if (!arr) { arr = []; this.deckGrid.set(k, arr); }
           arr.push(seg);
@@ -203,11 +277,6 @@ export class WorldSampler {
     return (v00 * (1 - fx) + v10 * fx) * (1 - fy) + (v01 * (1 - fx) + v11 * fx) * fy;
   }
 
-  /**
-   * Returns highest valid rideable surface (bridge deck or terrain)
-   * such that deckY <= currentY + 2.4m. This enables passing UNDER Han River
-   * bridges along riverside bike paths while riding ON TOP when taking ramps!
-   */
   sampleRideableSurface(
     x: number,
     z: number,
@@ -224,7 +293,7 @@ export class WorldSampler {
 
     const gx = Math.floor(x / this.deckCellSize);
     const gz = Math.floor(z / this.deckCellSize);
-    const segs = this.deckGrid.get(`${gx}_${gz}`);
+    const segs = this.deckGrid.get(packCellKey(gx, gz));
     if (segs) {
       for (let i = 0; i < segs.length; i++) {
         const s = segs[i];
@@ -247,10 +316,9 @@ export class WorldSampler {
       }
     }
 
-    // If on ground, check whether near an OSM cycleway
     if (kind === 'ground') {
       const cSegs = this.cycleGrid.get(
-        `${Math.floor(x / this.cycleCellSize)}_${Math.floor(z / this.cycleCellSize)}`
+        packCellKey(Math.floor(x / this.cycleCellSize), Math.floor(z / this.cycleCellSize))
       );
       if (cSegs) {
         for (let i = 0; i < cSegs.length; i++) {
@@ -268,7 +336,6 @@ export class WorldSampler {
       }
     }
 
-    // Compute forward slope grade
     const ahead = 5.0;
     const aheadElev = this.quickSurfaceHeight(x + fwdX * ahead, z + fwdZ * ahead, bestY);
     const backElev = this.quickSurfaceHeight(x - fwdX * ahead, z - fwdZ * ahead, bestY);
@@ -281,7 +348,7 @@ export class WorldSampler {
   private quickSurfaceHeight(x: number, z: number, refY: number): number {
     let bestY = this.sampleTerrain(x, z);
     const segs = this.deckGrid.get(
-      `${Math.floor(x / this.deckCellSize)}_${Math.floor(z / this.deckCellSize)}`
+      packCellKey(Math.floor(x / this.deckCellSize), Math.floor(z / this.deckCellSize))
     );
     if (segs) {
       for (let i = 0; i < segs.length; i++) {
@@ -306,30 +373,50 @@ export class WorldSampler {
     y: number,
     radius: number
   ): { x: number; z: number; hit: boolean } {
-    const gx = Math.floor(x / this.bldCellSize);
-    const gz = Math.floor(z / this.bldCellSize);
-    let nx = x, nz = z, hit = false;
+    const invCell = 1 / this.bldCellSize;
+    const gx = Math.floor((x - this.bldOriginX) * invCell);
+    const gz = Math.floor((z - this.bldOriginZ) * invCell);
+    const gw = this.bldGridW;
+    const gh = this.bldGridH;
+    const baseYArr = this.buildings.baseY;
+    const topYArr = this.buildings.topY;
+    const minXArr = this.bldMinX;
+    const maxXArr = this.bldMaxX;
+    const minZArr = this.bldMinZ;
+    const maxZArr = this.bldMaxZ;
+    const cellStart = this.bldCellStart;
+    const cellItems = this.bldCellItems;
 
+    let nx = x, nz = z, hit = false;
     for (let dz = -1; dz <= 1; dz++) {
+      const cz = gz + dz;
+      if (cz < 0 || cz >= gh) continue;
+      const rowOff = cz * gw;
       for (let dx = -1; dx <= 1; dx++) {
-        const arr = this.bldGrid.get(`${gx + dx}_${gz + dz}`);
-        if (!arr) continue;
-        for (let i = 0; i < arr.length; i++) {
-          const b = arr[i];
-          if (y < b.baseY - 0.5 || y > b.topY + 1.0) continue;
+        const cx = gx + dx;
+        if (cx < 0 || cx >= gw) continue;
+        const ci = rowOff + cx;
+        const s = cellStart[ci];
+        const e = cellStart[ci + 1];
+        for (let k = s; k < e; k++) {
+          const bi = cellItems[k];
+          if (y < baseYArr[bi] - 0.5 || y > topYArr[bi] + 1.0) continue;
+          const bMinX = minXArr[bi];
+          const bMaxX = maxXArr[bi];
+          const bMinZ = minZArr[bi];
+          const bMaxZ = maxZArr[bi];
           if (
-            nx < b.minX - radius ||
-            nx > b.maxX + radius ||
-            nz < b.minZ - radius ||
-            nz > b.maxZ + radius
+            nx < bMinX - radius ||
+            nx > bMaxX + radius ||
+            nz < bMinZ - radius ||
+            nz > bMaxZ + radius
           ) {
             continue;
           }
-          // Push out along shortest AABB penetration axis (soft urban riding feel)
-          const left = nx - (b.minX - radius);
-          const right = b.maxX + radius - nx;
-          const top = nz - (b.minZ - radius);
-          const bottom = b.maxZ + radius - nz;
+          const left = nx - (bMinX - radius);
+          const right = bMaxX + radius - nx;
+          const top = nz - (bMinZ - radius);
+          const bottom = bMaxZ + radius - nz;
           const m = Math.min(left, right, top, bottom);
           if (m > 0 && m < radius * 2.5) {
             hit = true;
@@ -342,6 +429,215 @@ export class WorldSampler {
       }
     }
     return { x: nx, z: nz, hit };
+  }
+
+  /**
+   * Sub-millisecond analytical 2.5D ray-building picker using Amanatides-Woo grid traversal.
+   * Zero Three.js CPU triangle raycasting required!
+   */
+  pickBuildingByRay(
+    ox: number,
+    oy: number,
+    oz: number,
+    dx: number,
+    dy: number,
+    dz: number,
+    maxDist = 2600
+  ): number {
+    this.pickTick++;
+    if (this.pickTick >= 0xfffffff0) {
+      this.pickStamp.fill(0);
+      this.pickTick = 1;
+    }
+    const tick = this.pickTick;
+    const stamp = this.pickStamp;
+    const gw = this.bldGridW;
+    const gh = this.bldGridH;
+    const cellSize = this.bldCellSize;
+    const origX = this.bldOriginX;
+    const origZ = this.bldOriginZ;
+    const gridMaxX = origX + gw * cellSize;
+    const gridMaxZ = origZ + gh * cellSize;
+
+    let bestT = maxDist;
+    let bestBld = -1;
+
+    const baseYArr = this.buildings.baseY;
+    const topYArr = this.buildings.topY;
+    const vStartArr = this.buildings.vStart;
+    const vCountArr = this.buildings.vCount;
+    const verts = this.buildings.vertices;
+    const minXArr = this.bldMinX;
+    const maxXArr = this.bldMaxX;
+    const minZArr = this.bldMinZ;
+    const maxZArr = this.bldMaxZ;
+    const cellStart = this.bldCellStart;
+    const cellItems = this.bldCellItems;
+
+    const invDx = Math.abs(dx) > 1e-8 ? 1 / dx : 0;
+    const invDy = Math.abs(dy) > 1e-8 ? 1 / dy : 0;
+    const invDz = Math.abs(dz) > 1e-8 ? 1 / dz : 0;
+
+    const testCell = (cx: number, cz: number) => {
+      if (cx < 0 || cx >= gw || cz < 0 || cz >= gh) return;
+      const ci = cz * gw + cx;
+      const s = cellStart[ci];
+      const e = cellStart[ci + 1];
+      for (let k = s; k < e; k++) {
+        const bi = cellItems[k];
+        if (stamp[bi] === tick) continue;
+        stamp[bi] = tick;
+
+        const bMinX = minXArr[bi];
+        const bMaxX = maxXArr[bi];
+        const bMinZ = minZArr[bi];
+        const bMaxZ = maxZArr[bi];
+        const baseY = baseYArr[bi];
+        const topY = topYArr[bi];
+
+        // 3D Ray-AABB slab test
+        let tMin = 0.5;
+        let tMax = bestT;
+
+        if (invDx !== 0) {
+          const tx1 = (bMinX - ox) * invDx;
+          const tx2 = (bMaxX - ox) * invDx;
+          const tLo = tx1 < tx2 ? tx1 : tx2;
+          const tHi = tx1 < tx2 ? tx2 : tx1;
+          if (tLo > tMin) tMin = tLo;
+          if (tHi < tMax) tMax = tHi;
+          if (tMin > tMax) continue;
+        } else if (ox < bMinX || ox > bMaxX) {
+          continue;
+        }
+
+        if (invDy !== 0) {
+          const ty1 = (baseY - oy) * invDy;
+          const ty2 = (topY - oy) * invDy;
+          const tLo = ty1 < ty2 ? ty1 : ty2;
+          const tHi = ty1 < ty2 ? ty2 : ty1;
+          if (tLo > tMin) tMin = tLo;
+          if (tHi < tMax) tMax = tHi;
+          if (tMin > tMax) continue;
+        } else if (oy < baseY || oy > topY) {
+          continue;
+        }
+
+        if (invDz !== 0) {
+          const tz1 = (bMinZ - oz) * invDz;
+          const tz2 = (bMaxZ - oz) * invDz;
+          const tLo = tz1 < tz2 ? tz1 : tz2;
+          const tHi = tz1 < tz2 ? tz2 : tz1;
+          if (tLo > tMin) tMin = tLo;
+          if (tHi < tMax) tMax = tHi;
+          if (tMin > tMax) continue;
+        } else if (oz < bMinZ || oz > bMaxZ) {
+          continue;
+        }
+
+        const vStart = vStartArr[bi];
+        const vCount = vCountArr[bi];
+
+        // Roof cap test
+        if (dy < -1e-6) {
+          const tCap = (topY - oy) / dy;
+          if (tCap > 0.5 && tCap < bestT) {
+            const hx = ox + dx * tCap;
+            const hz = oz + dz * tCap;
+            if (hx >= bMinX && hx <= bMaxX && hz >= bMinZ && hz <= bMaxZ && pointInFlatRing(hx, hz, verts, vStart, vCount)) {
+              bestT = tCap;
+              bestBld = bi;
+            }
+          }
+        }
+
+        // Vertical wall segment tests
+        for (let j = 0; j < vCount; j++) {
+          const jn = (j + 1) % vCount;
+          const x1 = verts[(vStart + j) * 2];
+          const z1 = verts[(vStart + j) * 2 + 1];
+          const ex = verts[(vStart + jn) * 2] - x1;
+          const ez = verts[(vStart + jn) * 2 + 1] - z1;
+          const denom = dx * ez - dz * ex;
+          if (Math.abs(denom) <= 1e-8) continue;
+          const rx = x1 - ox;
+          const rz = z1 - oz;
+          const t = (rx * ez - rz * ex) / denom;
+          if (t <= 0.5 || t >= bestT) continue;
+          const u = (rx * dz - rz * dx) / denom;
+          if (u < 0 || u > 1) continue;
+          const hy = oy + dy * t;
+          if (hy >= baseY && hy <= topY) {
+            bestT = t;
+            bestBld = bi;
+          }
+        }
+      }
+    };
+
+    // Near-vertical ray fast path
+    if (Math.hypot(dx, dz) < 1e-5) {
+      const cx = Math.floor((ox - origX) / cellSize);
+      const cz = Math.floor((oz - origZ) / cellSize);
+      testCell(cx, cz);
+      return bestBld;
+    }
+
+    // Clip ray to 2D grid bounds
+    let tEnter = 0;
+    let tExit = maxDist;
+    if (invDx !== 0) {
+      const tx1 = (origX - ox) * invDx;
+      const tx2 = (gridMaxX - ox) * invDx;
+      tEnter = Math.max(tEnter, Math.min(tx1, tx2));
+      tExit = Math.min(tExit, Math.max(tx1, tx2));
+    } else if (ox < origX || ox > gridMaxX) {
+      return -1;
+    }
+    if (invDz !== 0) {
+      const tz1 = (origZ - oz) * invDz;
+      const tz2 = (gridMaxZ - oz) * invDz;
+      tEnter = Math.max(tEnter, Math.min(tz1, tz2));
+      tExit = Math.min(tExit, Math.max(tz1, tz2));
+    } else if (oz < origZ || oz > gridMaxZ) {
+      return -1;
+    }
+    if (tEnter > tExit) return -1;
+
+    const sx = ox + dx * (tEnter + 1e-4);
+    const sz = oz + dz * (tEnter + 1e-4);
+    let gx = Math.max(0, Math.min(gw - 1, Math.floor((sx - origX) / cellSize)));
+    let gz = Math.max(0, Math.min(gh - 1, Math.floor((sz - origZ) / cellSize)));
+
+    const stepX = dx > 0 ? 1 : dx < 0 ? -1 : 0;
+    const stepZ = dz > 0 ? 1 : dz < 0 ? -1 : 0;
+    const tDeltaX = stepX !== 0 ? Math.abs(cellSize * invDx) : Infinity;
+    const tDeltaZ = stepZ !== 0 ? Math.abs(cellSize * invDz) : Infinity;
+
+    const nextBoundX = stepX > 0 ? origX + (gx + 1) * cellSize : origX + gx * cellSize;
+    const nextBoundZ = stepZ > 0 ? origZ + (gz + 1) * cellSize : origZ + gz * cellSize;
+    let tMaxX = stepX !== 0 ? (nextBoundX - ox) * invDx : Infinity;
+    let tMaxZ = stepZ !== 0 ? (nextBoundZ - oz) * invDz : Infinity;
+    let tCellEnter = tEnter;
+
+    const maxSteps = gw + gh + 4;
+    for (let s = 0; s < maxSteps; s++) {
+      if (tCellEnter >= bestT || tCellEnter > tExit) break;
+      testCell(gx, gz);
+      if (tMaxX < tMaxZ) {
+        tCellEnter = tMaxX;
+        gx += stepX;
+        tMaxX += tDeltaX;
+        if (gx < 0 || gx >= gw) break;
+      } else {
+        tCellEnter = tMaxZ;
+        gz += stepZ;
+        tMaxZ += tDeltaZ;
+        if (gz < 0 || gz >= gh) break;
+      }
+    }
+
+    return bestBld;
   }
 
   lookupLocation(x: number, z: number): { district: '동작구' | '용산구' | '인접구'; dong: string; lat: number; lon: number } {
@@ -362,7 +658,6 @@ export class WorldSampler {
         }
       }
     }
-    // Find nearest dong name
     let bestDong = district === '동작구' ? '노량진동' : district === '용산구' ? '이촌동' : '한강';
     let bestD = Infinity;
     for (let i = 0; i < this.dongWorld.length; i++) {

@@ -16,7 +16,11 @@ export class TerrainAndWater {
     uSunColor: { value: THREE.Color };
     uGlintStrength: { value: number };
   };
-  private readonly aerialTex: THREE.Texture;
+  private aerialTex: THREE.Texture;
+  private hasRealOrtho: boolean;
+  private readonly maxAnisotropy: number;
+  private currentTheme: ThemeId = 'aerial';
+  private lastSunDir = new THREE.Vector3(-0.6, 0.45, 0.5).normalize();
   private readonly twinGroup = new THREE.Group();
   private readonly boundaryGroup = new THREE.Group();
   private readonly treeGroup = new THREE.Group();
@@ -24,32 +28,47 @@ export class TerrainAndWater {
   constructor(
     meta: WorldMeta,
     terrainGrid: Float32Array,
-    orthoTex: THREE.Texture,
+    orthoTex: THREE.Texture | null,
     vectors: WorldVectors,
     sampler: WorldSampler,
-    maxAnisotropy: number
+    maxAnisotropy: number,
+    lowSpec = false
   ) {
-    this.aerialTex = orthoTex;
-    this.aerialTex.colorSpace = THREE.SRGBColorSpace;
-    this.aerialTex.anisotropy = Math.min(8, maxAnisotropy);
-    this.aerialTex.wrapS = THREE.ClampToEdgeWrapping;
-    this.aerialTex.wrapT = THREE.ClampToEdgeWrapping;
-    this.aerialTex.needsUpdate = true;
+    this.maxAnisotropy = maxAnisotropy;
+    if (orthoTex) {
+      this.aerialTex = orthoTex;
+      this.hasRealOrtho = true;
+      this.aerialTex.colorSpace = THREE.SRGBColorSpace;
+      this.aerialTex.anisotropy = Math.min(lowSpec ? 2 : 4, maxAnisotropy);
+      this.aerialTex.wrapS = THREE.ClampToEdgeWrapping;
+      this.aerialTex.wrapT = THREE.ClampToEdgeWrapping;
+      this.aerialTex.needsUpdate = true;
+    } else {
+      const placeholder = new THREE.DataTexture(new Uint8Array([255, 255, 255, 255]), 1, 1);
+      placeholder.colorSpace = THREE.SRGBColorSpace;
+      placeholder.needsUpdate = true;
+      this.aerialTex = placeholder;
+      this.hasRealOrtho = false;
+    }
 
-    // 1. High-resolution DEM terrain PlaneGeometry
-    // PlaneGeometry rotated -PI/2 has row 0 at -Z (MIN_Z = MAX_LAT = North)
-    // and col 0 at -X (MIN_X = MIN_LON = West), matching terrain.f32 and aerial_ortho.jpg 1:1!
-    const geom = new THREE.PlaneGeometry(
-      meta.worldWidth,
-      meta.worldDepth,
-      meta.terrainW - 1,
-      meta.terrainH - 1
-    );
+    // 1. Visual DEM terrain PlaneGeometry downsampled 2x (256x256 = 131k tris vs 524k tris!)
+    // Physics in WorldSampler still samples exact 513x513 terrain.f32!
+    const segW = Math.max(2, Math.floor((meta.terrainW - 1) / 2));
+    const segH = Math.max(2, Math.floor((meta.terrainH - 1) / 2));
+    const geom = new THREE.PlaneGeometry(meta.worldWidth, meta.worldDepth, segW, segH);
     geom.rotateX(-Math.PI / 2);
 
     const pos = geom.attributes.position as THREE.BufferAttribute;
-    for (let i = 0; i < terrainGrid.length; i++) {
-      pos.setY(i, terrainGrid[i]);
+    const cols = segW + 1;
+    const rows = segH + 1;
+    for (let iy = 0; iy < rows; iy++) {
+      const srcY = Math.min(meta.terrainH - 1, iy * 2);
+      const srcRowOff = srcY * meta.terrainW;
+      const dstRowOff = iy * cols;
+      for (let ix = 0; ix < cols; ix++) {
+        const srcX = Math.min(meta.terrainW - 1, ix * 2);
+        pos.setY(dstRowOff + ix, terrainGrid[srcRowOff + srcX]);
+      }
     }
     geom.computeVertexNormals();
 
@@ -57,7 +76,7 @@ export class TerrainAndWater {
       map: this.aerialTex,
       roughness: 0.94,
       metalness: 0.02,
-      color: new THREE.Color(0xffffff),
+      color: new THREE.Color(this.hasRealOrtho ? 0xffffff : 0x3d4c43),
     });
 
     this.terrainMesh = new THREE.Mesh(geom, this.terrainMat);
@@ -66,7 +85,7 @@ export class TerrainAndWater {
       0,
       (meta.minZ + meta.maxZ) * 0.5
     );
-    this.terrainMesh.receiveShadow = true;
+    this.terrainMesh.receiveShadow = false;
     this.group.add(this.terrainMesh);
 
     // 2. Animated Han River water shader at y = WATER_LEVEL (5.2m)
@@ -80,7 +99,8 @@ export class TerrainAndWater {
       uGlintStrength: { value: 0.7 },
     };
 
-    const waterGeom = new THREE.PlaneGeometry(meta.worldWidth + 2400, meta.worldDepth + 2400, 1, 1);
+    // Clip transparent water shader strictly to Han River corridor (Z in [-2750, +2450]) -> >60% less overdraw!
+    const waterGeom = new THREE.PlaneGeometry(meta.worldWidth + 2000, 5200, 1, 1);
     waterGeom.rotateX(-Math.PI / 2);
 
     const waterMat = new THREE.ShaderMaterial({
@@ -145,7 +165,7 @@ export class TerrainAndWater {
     this.waterMesh.position.set(
       (meta.minX + meta.maxX) * 0.5,
       meta.waterLevel,
-      (meta.minZ + meta.maxZ) * 0.5
+      -150
     );
     this.group.add(this.waterMesh);
 
@@ -154,7 +174,7 @@ export class TerrainAndWater {
     this.group.add(this.boundaryGroup);
 
     // 4. Procedural 3D trees on Namsan, Seodalsan, Guksabong, Boramae, Nodeulseom, Yongsan Park
-    this.buildVegetation(vectors, sampler);
+    this.buildVegetation(vectors, sampler, lowSpec);
     this.group.add(this.treeGroup);
 
     // 5. Twin ground subtle grid overlay
@@ -192,7 +212,20 @@ export class TerrainAndWater {
     this.twinGroup.add(grid);
   }
 
-  private buildVegetation(vectors: WorldVectors, sampler: WorldSampler) {
+  setAerialTexture(tex: THREE.Texture) {
+    const old = this.aerialTex;
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.anisotropy = Math.min(4, this.maxAnisotropy);
+    tex.wrapS = THREE.ClampToEdgeWrapping;
+    tex.wrapT = THREE.ClampToEdgeWrapping;
+    tex.needsUpdate = true;
+    this.aerialTex = tex;
+    this.hasRealOrtho = true;
+    if (old && old !== tex) old.dispose();
+    this.applyTheme(this.currentTheme, this.lastSunDir);
+  }
+
+  private buildVegetation(vectors: WorldVectors, sampler: WorldSampler, lowSpec: boolean) {
     // Scatter realistic trees inside OSM green polygons (parks/forests) & Namsan/Seodalsan slopes
     const positions: { x: number; y: number; z: number; scale: number; tint: number }[] = [];
     let rng = 42197;
@@ -214,7 +247,8 @@ export class TerrainAndWater {
     };
 
     // Place trees inside larger OSM park/forest polygons
-    const maxTrees = 3600;
+    const maxTrees = lowSpec ? 1600 : 3000;
+    const maxTotalTrees = lowSpec ? 2200 : 4200;
     const polys = vectors.greenPolys;
     for (let pi = 0; pi < polys.length && positions.length < maxTrees; pi++) {
       const poly = polys[pi];
@@ -257,7 +291,7 @@ export class TerrainAndWater {
       { cx: (126.9562 - sampler.meta.originLon) * sampler.meta.metersPerDegLon, cz: -(37.5176 - sampler.meta.originLat) * sampler.meta.metersPerDegLat, r: 160, n: 60 },
     ];
     for (const g of extraGroves) {
-      for (let i = 0; i < g.n && positions.length < 4900; i++) {
+      for (let i = 0; i < g.n && positions.length < maxTotalTrees; i++) {
         const ang = rand() * Math.PI * 2;
         const rad = Math.sqrt(rand()) * g.r;
         const x = g.cx + Math.cos(ang) * rad;
@@ -295,15 +329,17 @@ export class TerrainAndWater {
     inst.instanceMatrix.needsUpdate = true;
     if (inst.instanceColor) inst.instanceColor.needsUpdate = true;
     inst.castShadow = false;
-    inst.receiveShadow = true;
+    inst.receiveShadow = false;
     this.treeGroup.add(inst);
   }
 
   applyTheme(theme: ThemeId, sunDir: THREE.Vector3) {
-    this.waterUniforms.uSunDir.value.copy(sunDir).normalize();
+    this.currentTheme = theme;
+    this.lastSunDir.copy(sunDir).normalize();
+    this.waterUniforms.uSunDir.value.copy(this.lastSunDir);
     if (theme === 'aerial') {
       this.terrainMat.map = this.aerialTex;
-      this.terrainMat.color.setHex(0xffffff);
+      this.terrainMat.color.setHex(this.hasRealOrtho ? 0xffffff : 0x3d4c43);
       this.terrainMat.roughness = 0.94;
       this.terrainMat.needsUpdate = true;
       this.waterUniforms.uWaterColor.value.set('#1f668c');
@@ -335,7 +371,7 @@ export class TerrainAndWater {
       this.treeGroup.visible = false;
     } else if (theme === 'sunset') {
       this.terrainMat.map = this.aerialTex;
-      this.terrainMat.color.setHex(0xffd7b5);
+      this.terrainMat.color.setHex(this.hasRealOrtho ? 0xffd7b5 : 0x52413a);
       this.terrainMat.roughness = 0.92;
       this.terrainMat.needsUpdate = true;
       this.waterUniforms.uWaterColor.value.set('#34506d');
@@ -352,7 +388,7 @@ export class TerrainAndWater {
     } else {
       // night
       this.terrainMat.map = this.aerialTex;
-      this.terrainMat.color.setHex(0x28354f);
+      this.terrainMat.color.setHex(this.hasRealOrtho ? 0x28354f : 0x182234);
       this.terrainMat.roughness = 0.9;
       this.terrainMat.needsUpdate = true;
       this.waterUniforms.uWaterColor.value.set('#142a4d');

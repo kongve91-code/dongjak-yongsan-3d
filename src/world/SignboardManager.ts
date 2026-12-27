@@ -2,10 +2,14 @@ import * as THREE from 'three';
 import { formatFloorLabel, StoresAndMeta, ThemeId } from './constants';
 
 const ATLAS_COLS = 8;
-const ATLAS_ROWS = 32; // 256 signboard slots in one 2048x2048 texture!
 const SLOT_W = 256;
 const SLOT_H = 64;
 const CELL_SIZE = 45;
+const SIGN_FONT_FAMILY = "'Malgun Gothic', 'Apple SD Gothic Neo', 'Noto Sans KR', sans-serif";
+
+function packCellKey(gx: number, gz: number): number {
+  return ((gz + 2048) << 12) | ((gx + 2048) & 0xfff);
+}
 
 function getBrandStyle(name: string, fallbackBg: string, fallbackFg: string): { bg: string; fg: string; badge?: string } {
   if (/^CU\b|씨유/i.test(name)) return { bg: '#652c91', fg: '#b8e900', badge: '24' };
@@ -32,9 +36,10 @@ function getBrandStyle(name: string, fallbackBg: string, fallbackFg: string): { 
 export class SignboardManager {
   readonly group = new THREE.Group();
   private readonly data: StoresAndMeta;
-  private readonly spatialGrid = new Map<string, number[]>();
+  private readonly spatialGrid = new Map<number, number[]>();
   private readonly bldToStores = new Map<number, number[]>();
 
+  private readonly atlasRows: number;
   private readonly maxQuads: number;
   private readonly mesh: THREE.Mesh;
   private readonly posAttr: THREE.BufferAttribute;
@@ -46,10 +51,9 @@ export class SignboardManager {
   private readonly atlasCtx: CanvasRenderingContext2D;
   private readonly atlasTex: THREE.CanvasTexture;
 
-  // Slot allocator: storeIdx -> slotIdx, slotIdx -> storeIdx
   private readonly storeToSlot = new Map<number, number>();
-  private readonly slotToStore = new Int32Array(ATLAS_COLS * ATLAS_ROWS).fill(-1);
-  private readonly slotLastUsed = new Int32Array(ATLAS_COLS * ATLAS_ROWS);
+  private readonly slotToStore: Int32Array;
+  private readonly slotLastUsed: Int32Array;
   private frameTick = 0;
 
   private enabled = true;
@@ -57,9 +61,9 @@ export class SignboardManager {
   private lastRefreshY = Infinity;
   private lastRefreshZ = Infinity;
   private lastRefreshTime = -10;
+  private lastLabelTime = -10;
   private visibleCount = 0;
 
-  // Floating micro-labels (DOM overlay) for the closest ~8 shops ahead of player
   private readonly labelLayer: HTMLElement;
   private readonly labelEls: { el: HTMLElement; storeIdx: number }[] = [];
   private readonly onSelectStoreBuilding: (bIdx: number, sIdx: number) => void;
@@ -67,18 +71,24 @@ export class SignboardManager {
   constructor(
     data: StoresAndMeta,
     isMobile: boolean,
+    lowSpec: boolean,
     onSelectStoreBuilding: (bIdx: number, sIdx: number) => void
   ) {
     this.data = data;
-    this.maxQuads = isMobile ? 90 : 168;
+    this.atlasRows = lowSpec || isMobile ? 16 : 32; // 8MB atlas on eco/mobile vs 16MB on high desktop
+    this.maxQuads = isMobile ? 84 : lowSpec ? 112 : 168;
     this.onSelectStoreBuilding = onSelectStoreBuilding;
 
-    // Index all 40k-60k stores into 45m spatial hash AND bIdx -> store[] map
+    const totalSlots = ATLAS_COLS * this.atlasRows;
+    this.slotToStore = new Int32Array(totalSlots).fill(-1);
+    this.slotLastUsed = new Int32Array(totalSlots);
+
+    // Index all 45k+ stores into integer-keyed 45m spatial hash AND bIdx -> store[] map
     const count = data.sName.length;
     for (let i = 0; i < count; i++) {
       const gx = Math.floor(data.sX[i] / CELL_SIZE);
       const gz = Math.floor(data.sZ[i] / CELL_SIZE);
-      const key = `${gx}_${gz}`;
+      const key = packCellKey(gx, gz);
       let arr = this.spatialGrid.get(key);
       if (!arr) { arr = []; this.spatialGrid.set(key, arr); }
       arr.push(i);
@@ -91,10 +101,9 @@ export class SignboardManager {
       }
     }
 
-    // Create 2048x2048 dynamic canvas texture atlas
     this.atlasCanvas = document.createElement('canvas');
     this.atlasCanvas.width = ATLAS_COLS * SLOT_W;
-    this.atlasCanvas.height = ATLAS_ROWS * SLOT_H;
+    this.atlasCanvas.height = this.atlasRows * SLOT_H;
     this.atlasCtx = this.atlasCanvas.getContext('2d')!;
     this.atlasCtx.fillStyle = '#0f172a';
     this.atlasCtx.fillRect(0, 0, this.atlasCanvas.width, this.atlasCanvas.height);
@@ -105,7 +114,6 @@ export class SignboardManager {
     this.atlasTex.magFilter = THREE.LinearFilter;
     this.atlasTex.flipY = false;
 
-    // Single dynamic mesh for ALL visible 3D signboards (1 draw call!)
     const posArr = new Float32Array(this.maxQuads * 6 * 3);
     const uvArr = new Float32Array(this.maxQuads * 6 * 2);
     this.posAttr = new THREE.BufferAttribute(posArr, 3);
@@ -127,8 +135,8 @@ export class SignboardManager {
     this.mesh.frustumCulled = false;
     this.group.add(this.mesh);
 
-    // Floating micro-labels DOM container
     this.labelLayer = document.getElementById('store-label-layer')!;
+    this.labelLayer.innerHTML = '';
     for (let i = 0; i < 8; i++) {
       const el = document.createElement('button');
       el.type = 'button';
@@ -161,7 +169,6 @@ export class SignboardManager {
   }
 
   applyTheme(theme: ThemeId) {
-    // At night, signboards glow brightly like authentic Seoul neon streets!
     if (theme === 'night') {
       this.mat.color.setHex(0xffffff);
     } else if (theme === 'sunset') {
@@ -183,40 +190,37 @@ export class SignboardManager {
     const st = getBrandStyle(rawName, cat.bg, cat.fg);
     const fl = formatFloorLabel(this.data.sFloor[storeIdx]);
 
-    // Crisp Korean commercial signboard frame
     ctx.fillStyle = st.bg;
     ctx.fillRect(ox, oy, SLOT_W, SLOT_H);
 
-    // Inner border
     ctx.strokeStyle = 'rgba(255,255,255,0.45)';
     ctx.lineWidth = 3;
     ctx.strokeRect(ox + 2, oy + 2, SLOT_W - 4, SLOT_H - 4);
 
-    // Left floor/icon badge
     const badgeW = st.badge ? 46 : 38;
     ctx.fillStyle = 'rgba(0,0,0,0.32)';
     ctx.fillRect(ox + 5, oy + 5, badgeW, SLOT_H - 10);
     ctx.fillStyle = st.fg;
-    ctx.font = 'bold 20px "Pretendard", "Malgun Gothic", sans-serif';
+    ctx.font = `bold 20px ${SIGN_FONT_FAMILY}`;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillText(st.badge || fl, ox + 5 + badgeW * 0.5, oy + SLOT_H * 0.5 + 1);
 
-    // Store name (auto-fit font size so Korean text is razor sharp!)
+    // Single measureText at 26px + direct proportional fit (zero loop!)
     const maxTextW = SLOT_W - badgeW - 22;
     const dispName = rawName.length > 13 ? rawName.slice(0, 12) + '…' : rawName;
-    let fontSize = 27;
-    ctx.font = `800 ${fontSize}px "Pretendard", "Malgun Gothic", sans-serif`;
-    while (fontSize > 16 && ctx.measureText(dispName).width > maxTextW) {
-      fontSize -= 2;
-      ctx.font = `800 ${fontSize}px "Pretendard", "Malgun Gothic", sans-serif`;
+    ctx.font = `800 26px ${SIGN_FONT_FAMILY}`;
+    const measuredW = ctx.measureText(dispName).width;
+    if (measuredW > maxTextW) {
+      const scaled = Math.max(15, Math.floor(26 * (maxTextW / measuredW)));
+      ctx.font = `800 ${scaled}px ${SIGN_FONT_FAMILY}`;
     }
     ctx.fillStyle = st.fg;
     ctx.textAlign = 'left';
     ctx.fillText(dispName, ox + badgeW + 13, oy + (st.badge ? SLOT_H * 0.44 : SLOT_H * 0.52));
 
     if (st.badge) {
-      ctx.font = 'bold 12px sans-serif';
+      ctx.font = `bold 12px ${SIGN_FONT_FAMILY}`;
       ctx.fillStyle = 'rgba(255,255,255,0.82)';
       ctx.fillText(`${fl} · ${cat.name}`, ox + badgeW + 13, oy + SLOT_H - 12);
     }
@@ -228,8 +232,7 @@ export class SignboardManager {
       this.slotLastUsed[existing] = this.frameTick;
       return { slot: existing, dirty: false };
     }
-    // Evict least-recently-used slot
-    const totalSlots = ATLAS_COLS * ATLAS_ROWS;
+    const totalSlots = ATLAS_COLS * this.atlasRows;
     let bestSlot = 0;
     let bestTick = Infinity;
     for (let s = 0; s < totalSlots; s++) {
@@ -262,7 +265,7 @@ export class SignboardManager {
     if (!this.enabled) return;
 
     const moved = Math.hypot(px - this.lastRefreshX, pz - this.lastRefreshZ, (py - this.lastRefreshY) * 0.5);
-    const radius = isFlight ? 145 : 98;
+    const radius = isFlight ? 140 : 95;
     const hideHigh = isFlight && py > 210;
 
     if (hideHigh) {
@@ -287,7 +290,7 @@ export class SignboardManager {
 
       for (let gz = gz0; gz <= gz1; gz++) {
         for (let gx = gx0; gx <= gx1; gx++) {
-          const arr = this.spatialGrid.get(`${gx}_${gz}`);
+          const arr = this.spatialGrid.get(packCellKey(gx, gz));
           if (!arr) continue;
           for (let i = 0; i < arr.length; i++) {
             const idx = arr[i];
@@ -307,6 +310,8 @@ export class SignboardManager {
       let atlasDirty = false;
       const signW = 3.0;
       const signH = 0.78;
+      const invW = 1 / this.atlasCanvas.width;
+      const invH = 1 / this.atlasCanvas.height;
 
       for (let q = 0; q < pickN; q++) {
         const sIdx = candidates[q].idx;
@@ -317,14 +322,12 @@ export class SignboardManager {
         const sy = this.data.sY[sIdx];
         const sz = this.data.sZ[sIdx];
         const yawRad = (this.data.sYaw[sIdx] * Math.PI) / 180;
-        // Outward normal is (sin(yaw), 0, -cos(yaw)); viewer-right when looking at front is (-cos(yaw), 0, -sin(yaw))
         const rx = -Math.cos(yawRad) * (signW * 0.5);
         const rz = -Math.sin(yawRad) * (signW * 0.5);
         const y0 = sy - signH * 0.5;
         const y1 = sy + signH * 0.5;
 
         const pOff = q * 18;
-        // Quad BL, BR, TR, BL, TR, TL
         posArr[pOff] = sx - rx; posArr[pOff + 1] = y0; posArr[pOff + 2] = sz - rz;
         posArr[pOff + 3] = sx + rx; posArr[pOff + 4] = y0; posArr[pOff + 5] = sz + rz;
         posArr[pOff + 6] = sx + rx; posArr[pOff + 7] = y1; posArr[pOff + 8] = sz + rz;
@@ -334,10 +337,10 @@ export class SignboardManager {
 
         const col = slot % ATLAS_COLS;
         const row = Math.floor(slot / ATLAS_COLS);
-        const u0 = (col * SLOT_W + 1) / this.atlasCanvas.width;
-        const u1 = ((col + 1) * SLOT_W - 1) / this.atlasCanvas.width;
-        const v0 = (row * SLOT_H + 1) / this.atlasCanvas.height;
-        const v1 = ((row + 1) * SLOT_H - 1) / this.atlasCanvas.height;
+        const u0 = (col * SLOT_W + 1) * invW;
+        const u1 = ((col + 1) * SLOT_W - 1) * invW;
+        const v0 = (row * SLOT_H + 1) * invH;
+        const v1 = ((row + 1) * SLOT_H - 1) * invH;
 
         const uOff = q * 12;
         uvArr[uOff] = u0; uvArr[uOff + 1] = v1;
@@ -354,8 +357,11 @@ export class SignboardManager {
       if (atlasDirty) this.atlasTex.needsUpdate = true;
     }
 
-    // Update closest non-overlapping floating micro-labels (for crystal-clear reading while riding!)
-    this.updateMicroLabels(px, pz, camera);
+    // Throttle micro-label DOM projection to 12 Hz using GPU-composited translate3d!
+    if (elapsedSec - this.lastLabelTime >= 0.085) {
+      this.lastLabelTime = elapsedSec;
+      this.updateMicroLabels(px, pz, camera);
+    }
   }
 
   private updateMicroLabels(px: number, pz: number, camera: THREE.PerspectiveCamera) {
@@ -372,7 +378,7 @@ export class SignboardManager {
     const nearby: { idx: number; d: number }[] = [];
     for (let gz = gz0; gz <= gz1; gz++) {
       for (let gx = gx0; gx <= gx1; gx++) {
-        const arr = this.spatialGrid.get(`${gx}_${gz}`);
+        const arr = this.spatialGrid.get(packCellKey(gx, gz));
         if (!arr) continue;
         for (let i = 0; i < arr.length; i++) {
           const idx = arr[i];
@@ -404,12 +410,13 @@ export class SignboardManager {
       placed.push([x0, y0, x1, y1]);
 
       const entry = this.labelEls[used++];
-      entry.storeIdx = sIdx;
-      const fl = formatFloorLabel(this.data.sFloor[sIdx]);
-      const nm = this.data.sName[sIdx];
-      entry.el.textContent = `${fl} ${nm.length > 10 ? nm.slice(0, 10) + '…' : nm}`;
-      entry.el.style.left = `${sx}px`;
-      entry.el.style.top = `${sy}px`;
+      if (entry.storeIdx !== sIdx) {
+        entry.storeIdx = sIdx;
+        const fl = formatFloorLabel(this.data.sFloor[sIdx]);
+        const nm = this.data.sName[sIdx];
+        entry.el.textContent = `${fl} ${nm.length > 10 ? nm.slice(0, 10) + '…' : nm}`;
+      }
+      entry.el.style.transform = `translate3d(${sx.toFixed(1)}px, ${sy.toFixed(1)}px, 0) translate(-50%, -100%)`;
       entry.el.classList.remove('hidden');
     }
 

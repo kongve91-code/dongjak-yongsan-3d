@@ -11,6 +11,8 @@
     <link
       rel="stylesheet"
       href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard/dist/web/static/pretendard-dynamic-subset.css"
+      media="print"
+      onload="this.media='all'"
     />
   </head>
   <body>
@@ -76,6 +78,7 @@
             <button class="theme-btn" data-theme="sunset" type="button" title="3: 한강 노을">노을</button>
             <button class="theme-btn" data-theme="night" type="button" title="4: 서울 야경">야경</button>
           </div>
+          <button id="btn-quality" class="icon-btn" type="button" title="그래픽 품질 전환 (노트북 쾌적 / 고화질)">쾌적</button>
           <button id="btn-signs" class="icon-btn active" type="button" title="3D 한글 상호 간판 토글">간판</button>
           <button id="btn-map-toggle" class="icon-btn mobile-only-btn" type="button" title="미니맵 보기">맵</button>
           <button id="btn-pins" class="icon-btn active" type="button" title="랜드마크 핀 토글 (L)">핀</button>

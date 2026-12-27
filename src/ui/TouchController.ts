@@ -44,6 +44,17 @@ export class TouchController {
 
     this.refreshVisibility();
     window.addEventListener('resize', () => this.refreshVisibility());
+    // Reveal touch pad seamlessly if a user actually touches a convertible/tablet screen
+    window.addEventListener(
+      'pointerdown',
+      (e) => {
+        if (e.pointerType === 'touch' && !this.state.active) {
+          this.state.active = true;
+          this.root.classList.remove('hidden');
+        }
+      },
+      { passive: true }
+    );
 
     // Multi-touch independent virtual joystick tracking via pointerId
     this.joyZone.addEventListener('pointerdown', (e) => {
@@ -149,9 +160,12 @@ export class TouchController {
   }
 
   refreshVisibility() {
-    const isTouchCapable =
-      'ontouchstart' in window || navigator.maxTouchPoints > 0 || window.innerWidth <= 860;
-    this.state.active = isTouchCapable;
-    this.root.classList.toggle('hidden', !isTouchCapable);
+    // Only auto-show touch controls on true mobile/tablet viewports (NOT desktop touchscreen laptops!)
+    const isCoarseOnly =
+      window.matchMedia?.('(pointer: coarse)').matches === true &&
+      window.matchMedia?.('(any-pointer: fine)').matches !== true;
+    const isMobileTouch = window.innerWidth <= 860 || isCoarseOnly;
+    this.state.active = isMobileTouch;
+    this.root.classList.toggle('hidden', !isMobileTouch);
   }
 }

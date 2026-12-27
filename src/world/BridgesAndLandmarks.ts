@@ -23,6 +23,8 @@ export class BridgesAndLandmarks {
   private nTowerBeacon: THREE.PointLight | null = null;
   private lampMat: THREE.MeshBasicMaterial;
   private readonly banpoCurve: THREE.CatmullRomCurve3 | null = null;
+  private readonly pierTransforms: { x: number; y: number; z: number; rotY: number; sx: number; sy: number; sz: number }[] = [];
+  private readonly lampPositions: THREE.Vector3[] = [];
 
   constructor(meta: WorldMeta, vectors: WorldVectors, sampler: WorldSampler) {
     this.lampMat = new THREE.MeshBasicMaterial({ color: 0xffe8a3 });
@@ -42,6 +44,37 @@ export class BridgesAndLandmarks {
         this.spawnTrain(br, 0.025, -4.5, 0.85, 0x3b82f6, 5); // KTX-Sancheon
         this.spawnTrain(br, -0.019, 3.8, 0.85, 0x1e40af, 6); // Line 1
       }
+    }
+
+    // Batch ALL bridge piers and streetlamps into 2 InstancedMeshes (cuts ~320 draw calls -> 2!)
+    const dummy = new THREE.Object3D();
+    if (this.pierTransforms.length > 0) {
+      const pierMat = new THREE.MeshStandardMaterial({ color: 0x8b95a1, roughness: 0.88 });
+      const pierInst = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 1, 1), pierMat, this.pierTransforms.length);
+      for (let i = 0; i < this.pierTransforms.length; i++) {
+        const pt = this.pierTransforms[i];
+        dummy.position.set(pt.x, pt.y, pt.z);
+        dummy.rotation.set(0, pt.rotY, 0);
+        dummy.scale.set(pt.sx, pt.sy, pt.sz);
+        dummy.updateMatrix();
+        pierInst.setMatrixAt(i, dummy.matrix);
+      }
+      pierInst.instanceMatrix.needsUpdate = true;
+      pierInst.castShadow = false;
+      pierInst.receiveShadow = false;
+      this.group.add(pierInst);
+    }
+    if (this.lampPositions.length > 0) {
+      const lampInst = new THREE.InstancedMesh(new THREE.SphereGeometry(0.65, 6, 6), this.lampMat, this.lampPositions.length);
+      dummy.rotation.set(0, 0, 0);
+      dummy.scale.set(1, 1, 1);
+      for (let i = 0; i < this.lampPositions.length; i++) {
+        dummy.position.copy(this.lampPositions[i]);
+        dummy.updateMatrix();
+        lampInst.setMatrixAt(i, dummy.matrix);
+      }
+      lampInst.instanceMatrix.needsUpdate = true;
+      this.group.add(lampInst);
     }
 
     if (banpoPts.length >= 2) {
@@ -179,12 +212,11 @@ export class BridgesAndLandmarks {
       side: THREE.DoubleSide,
     });
     const deckMesh = new THREE.Mesh(deckGeom, deckMat);
-    deckMesh.castShadow = true;
-    deckMesh.receiveShadow = true;
+    deckMesh.castShadow = false;
+    deckMesh.receiveShadow = false;
     this.group.add(deckMesh);
 
-    // Bridge Piers & Streetlamps
-    const pierMat = new THREE.MeshStandardMaterial({ color: 0x8b95a1, roughness: 0.88 });
+    // Bridge Piers & Streetlamps (collected for InstancedMesh batching!)
     const curve = new THREE.CatmullRomCurve3(pts);
     const totalLen = curve.getLength();
     const pierSpacing = isRamp ? 70 : isJamsu ? 48 : 88;
@@ -197,31 +229,31 @@ export class BridgesAndLandmarks {
       const ang = Math.atan2(tan.x, tan.z);
       const h = p.y - thickness - (waterLevel - 2.5);
       if (h < 1.5) continue;
-      // Don't drop piers onto middle of Nodeulseom grass plaza
       if (br.id === 'hangang' && t > 0.44 && t < 0.56) continue;
 
-      const pier = new THREE.Mesh(
-        new THREE.BoxGeometry(hw * (isRamp ? 0.55 : 1.45), h, isJamsu ? 2.4 : 4.2),
-        pierMat
-      );
-      pier.position.set(p.x, p.y - thickness - h * 0.5, p.z);
-      pier.rotation.y = ang;
-      this.group.add(pier);
+      this.pierTransforms.push({
+        x: p.x,
+        y: p.y - thickness - h * 0.5,
+        z: p.z,
+        rotY: ang,
+        sx: hw * (isRamp ? 0.55 : 1.45),
+        sy: h,
+        sz: isJamsu ? 2.4 : 4.2,
+      });
     }
 
     // Streetlight globes along major road/bike bridges
     if (!isRail && !isRamp) {
       const lampCount = Math.floor(totalLen / 55);
-      const lampGeom = new THREE.SphereGeometry(0.65, 6, 6);
       for (let i = 1; i < lampCount; i++) {
         const t = i / lampCount;
         const p = curve.getPointAt(t);
         const tan = curve.getTangentAt(t).normalize();
         const right = new THREE.Vector3(-tan.z, 0, tan.x);
         for (const side of [-1, 1]) {
-          const globe = new THREE.Mesh(lampGeom, this.lampMat);
-          globe.position.copy(p).addScaledVector(right, side * (hw - 0.8)).add(new THREE.Vector3(0, 6.2, 0));
-          this.group.add(globe);
+          this.lampPositions.push(
+            p.clone().addScaledVector(right, side * (hw - 0.8)).add(new THREE.Vector3(0, 6.2, 0))
+          );
         }
       }
     }
