@@ -43,7 +43,7 @@ export interface WorldMeta {
 export interface BridgeDef {
   id: string;
   name: string;
-  style: 'arch_hangang' | 'arch_dongjak' | 'jamsu' | 'banpo' | 'girder' | 'rail_truss' | 'ramp';
+  style: 'arch_hangang' | 'arch_dongjak' | 'arch_seogang' | 'jamsu' | 'banpo' | 'girder' | 'rail_truss' | 'ramp';
   deckType: 'bridge' | 'cycleway' | 'rail';
   halfWidth: number;
   points: [number, number, number][]; // [x, y, z]
@@ -97,6 +97,7 @@ export interface StationNode {
 export interface WorldVectors {
   dongjakRings: [number, number][][];
   yongsanRings: [number, number][][];
+  yeouidoRings: [number, number][][];
   nodeulseomRings: [number, number][][];
   dongs: DongNode[];
   stations: StationNode[];
@@ -197,17 +198,19 @@ export interface PresetSpot {
 }
 
 export const QUICK_PRESETS: PresetSpot[] = [
+  { id: 'twinpark', label: '🏠 본동 래미안트윈파크', lat: 37.5131, lon: 126.9522, defaultMode: 'flight', headingDeg: 325 },
+  { id: 'thehyundai', label: '더현대·파크원(여의도)', lat: 37.5260, lon: 126.9242, defaultMode: 'flight', headingDeg: 90 },
+  { id: 'ifc', label: '여의도 IFC·콘래드', lat: 37.5240, lon: 126.9225, defaultMode: 'flight', headingDeg: 68 },
+  { id: 'assembly', label: '국회의사당(여의도)', lat: 37.5290, lon: 126.9175, defaultMode: 'flight', headingDeg: 315 },
+  { id: '63square', label: '여의도 63스퀘어', lat: 37.5180, lon: 126.9428, defaultMode: 'flight', headingDeg: 315 },
   { id: 'noryangjin', label: '노량진·수산시장', lat: 37.5133, lon: 126.9421, defaultMode: 'bicycle', headingDeg: 90 },
   { id: 'sangdo', label: '상도·장승배기', lat: 37.5030, lon: 126.9478, defaultMode: 'bicycle', headingDeg: 10 },
   { id: 'heukseok', label: '흑석·중앙대', lat: 37.5068, lon: 126.9586, defaultMode: 'bicycle', headingDeg: 55 },
-  { id: 'sadang', label: '사당·이수역', lat: 37.4864, lon: 126.9822, defaultMode: 'bicycle', headingDeg: 0 },
-  { id: 'boramae', label: '보라매공원', lat: 37.4935, lon: 126.9195, defaultMode: 'flight', headingDeg: 55 },
   { id: 'hangang_br', label: '한강대교·노들섬', lat: 37.5155, lon: 126.9575, defaultMode: 'bicycle', headingDeg: 19.4 },
   { id: 'dongjak_br', label: '동작대교·현충원', lat: 37.5065, lon: 126.9811, defaultMode: 'bicycle', headingDeg: 6 },
   { id: 'ichon', label: '이촌한강공원', lat: 37.5186, lon: 126.9722, defaultMode: 'bicycle', headingDeg: 270 },
   { id: 'jamsu', label: '잠수교·서빙고', lat: 37.5158, lon: 126.9946, defaultMode: 'bicycle', headingDeg: 335 },
   { id: 'yongsan', label: '용산역·아모레', lat: 37.5287, lon: 126.9679, defaultMode: 'bicycle', headingDeg: 300 },
-  { id: 'itaewon', label: '이태원·해방촌', lat: 37.5345, lon: 126.9946, defaultMode: 'flight', headingDeg: 325 },
   { id: 'namsan', label: '남산 N서울타워', lat: 37.5512, lon: 126.9873, defaultMode: 'flight', headingDeg: 210 },
 ];
 

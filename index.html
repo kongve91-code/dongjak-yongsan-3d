@@ -6,7 +6,7 @@
       name="viewport"
       content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
     />
-    <title>동작→용산 3D 시뮬레이터 · 한강 비행·자전거</title>
+    <title>동작·여의도·용산 3D 시뮬레이터 · 한강 비행·자전거</title>
     <link rel="preconnect" href="https://cdn.jsdelivr.net" />
     <link
       rel="stylesheet"
@@ -23,8 +23,8 @@
     <div id="loading-overlay">
       <div class="loading-card">
         <div class="loading-badge">SEOUL 3D REAL-DATA TWIN</div>
-        <h1>동작구 → 용산구 3D 시뮬레이터</h1>
-        <p class="loading-sub">실측 DEM 지형 · 위성 정사영상 · Overture 3D 건물 · 한강 교량·자전거도로 로드 중</p>
+        <h1>동작 · 여의도 · 용산 3D 시뮬레이터</h1>
+        <p class="loading-sub">실측 DEM 지형 · 줌17 초고해상도 항공영상 · 3개구 건축물대장 · 래미안트윈파크·여의도 빌딩숲</p>
         <div class="loading-bar-track">
           <div id="loading-bar-fill"></div>
         </div>
@@ -99,7 +99,7 @@
         <div id="left-panel-body">
           <div class="panel-section-title">추천 코스 (실제 도로·교량 선형)</div>
           <div id="course-list" class="course-list"></div>
-          <div class="panel-section-title">동작→용산 주요 거점</div>
+          <div class="panel-section-title">동작·여의도·용산 주요 거점</div>
           <div id="preset-grid" class="preset-grid"></div>
           <div class="panel-section-title flight-only-row" id="flight-sub-row">
             비행 방식 (V)
@@ -156,7 +156,7 @@
       <!-- 우측 하단 미니맵 & 고도 단면도 -->
       <div id="minimap-panel">
         <div class="minimap-head">
-          <span>동작·용산 레이더 (클릭 이동)</span>
+          <span>동작·여의도·용산 레이더</span>
           <span id="course-progress-label">0.0 km</span>
         </div>
         <canvas id="minimap-canvas" width="236" height="212"></canvas>
@@ -216,7 +216,7 @@
       <div id="help-modal" class="hidden" role="dialog" aria-label="조작키 안내">
         <div class="help-card">
           <div class="help-head">
-            <h2>동작구 → 용산구 3D 시뮬레이터 조작 안내</h2>
+            <h2>동작 · 여의도 · 용산 3D 시뮬레이터 조작 안내</h2>
             <button id="btn-close-help" type="button">닫기</button>
           </div>
           <div class="help-cols">

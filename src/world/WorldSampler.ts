@@ -83,6 +83,7 @@ export class WorldSampler {
 
   private readonly djBounds: [number, number, number, number][];
   private readonly ysBounds: [number, number, number, number][];
+  private readonly ydBounds: [number, number, number, number][];
   private readonly dongWorld: { name: string; x: number; z: number }[];
 
   constructor(
@@ -222,6 +223,7 @@ export class WorldSampler {
       });
     this.djBounds = computeBounds(vectors.dongjakRings);
     this.ysBounds = computeBounds(vectors.yongsanRings);
+    this.ydBounds = computeBounds(vectors.yeouidoRings || []);
 
     this.dongWorld = vectors.dongs.map((d) => ({
       name: d.name,
@@ -640,8 +642,59 @@ export class WorldSampler {
     return bestBld;
   }
 
-  lookupLocation(x: number, z: number): { district: '동작구' | '용산구' | '인접구'; dong: string; lat: number; lon: number } {
-    let district: '동작구' | '용산구' | '인접구' = '인접구';
+  findNearestBuildingAt(x: number, z: number, maxRadius = 28): number {
+    const r = Math.max(4, maxRadius);
+    const cellSize = this.bldCellSize;
+    const gx0 = Math.max(0, Math.floor((x - r - this.bldOriginX) / cellSize));
+    const gx1 = Math.min(this.bldGridW - 1, Math.floor((x + r - this.bldOriginX) / cellSize));
+    const gz0 = Math.max(0, Math.floor((z - r - this.bldOriginZ) / cellSize));
+    const gz1 = Math.min(this.bldGridH - 1, Math.floor((z + r - this.bldOriginZ) / cellSize));
+
+    const verts = this.buildings.vertices;
+    let bestHit = -1;
+    let bestTop = -Infinity;
+    let bestDist2 = r * r;
+    let bestNear = -1;
+
+    for (let gz = gz0; gz <= gz1; gz++) {
+      const rowOff = gz * this.bldGridW;
+      for (let gx = gx0; gx <= gx1; gx++) {
+        const ci = rowOff + gx;
+        const start = this.bldCellStart[ci];
+        const end = this.bldCellStart[ci + 1];
+        for (let p = start; p < end; p++) {
+          const i = this.bldCellItems[p];
+          if (x >= this.bldMinX[i] && x <= this.bldMaxX[i] && z >= this.bldMinZ[i] && z <= this.bldMaxZ[i]) {
+            const vs = this.buildings.vStart[i];
+            const vc = this.buildings.vCount[i];
+            let inside = false;
+            for (let j = 0, k = vc - 1; j < vc; k = j++) {
+              const xj = verts[(vs + j) * 2], zj = verts[(vs + j) * 2 + 1];
+              const xk = verts[(vs + k) * 2], zk = verts[(vs + k) * 2 + 1];
+              if ((zj > z) !== (zk > z) && x < ((xk - xj) * (z - zj)) / (zk - zj + 1e-12) + xj) {
+                inside = !inside;
+              }
+            }
+            if (inside && this.buildings.topY[i] > bestTop) {
+              bestTop = this.buildings.topY[i];
+              bestHit = i;
+            }
+          }
+          const cx = (this.bldMinX[i] + this.bldMaxX[i]) * 0.5;
+          const cz = (this.bldMinZ[i] + this.bldMaxZ[i]) * 0.5;
+          const d2 = (cx - x) ** 2 + (cz - z) ** 2;
+          if (d2 < bestDist2) {
+            bestDist2 = d2;
+            bestNear = i;
+          }
+        }
+      }
+    }
+    return bestHit >= 0 ? bestHit : bestNear;
+  }
+
+  lookupLocation(x: number, z: number): { district: '동작구' | '용산구' | '여의도' | '인접구'; dong: string; lat: number; lon: number } {
+    let district: '동작구' | '용산구' | '여의도' | '인접구' = '인접구';
     for (let i = 0; i < this.vectors.dongjakRings.length; i++) {
       const [bx0, bz0, bx1, bz1] = this.djBounds[i];
       if (x >= bx0 && x <= bx1 && z >= bz0 && z <= bz1 && pointInRing(x, z, this.vectors.dongjakRings[i])) {
@@ -658,7 +711,17 @@ export class WorldSampler {
         }
       }
     }
-    let bestDong = district === '동작구' ? '노량진동' : district === '용산구' ? '이촌동' : '한강';
+    if (district === '인접구' && this.vectors.yeouidoRings) {
+      for (let i = 0; i < this.vectors.yeouidoRings.length; i++) {
+        const [bx0, bz0, bx1, bz1] = this.ydBounds[i];
+        if (x >= bx0 && x <= bx1 && z >= bz0 && z <= bz1 && pointInRing(x, z, this.vectors.yeouidoRings[i])) {
+          district = '여의도';
+          break;
+        }
+      }
+    }
+    let bestDong =
+      district === '동작구' ? '노량진동' : district === '용산구' ? '이촌동' : district === '여의도' ? '여의도동' : '한강';
     let bestD = Infinity;
     for (let i = 0; i < this.dongWorld.length; i++) {
       const d = this.dongWorld[i];

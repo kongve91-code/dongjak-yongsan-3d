@@ -1,6 +1,6 @@
 {
-  "version": "2.0.0",
-  "generatedAt": "2026-12-27T06:34:54.095Z",
+  "version": "3.0.0",
+  "generatedAt": "2026-12-27T10:50:13.043Z",
   "originLat": 37.5176,
   "originLon": 126.958,
   "minLat": 37.474,
@@ -21,16 +21,16 @@
   "orthoH": 3664,
   "waterLevel": 5.2,
   "stats": {
-    "buildingCount": 42942,
-    "buildingVertices": 226327,
-    "registryMatchedCount": 5958,
-    "storeCount": 45797,
-    "bridgeCount": 11,
+    "buildingCount": 46162,
+    "buildingVertices": 250179,
+    "registryMatchedCount": 11909,
+    "storeCount": 54234,
+    "bridgeCount": 15,
     "cyclewayCount": 541,
     "roadCount": 1565,
     "stationCount": 76,
     "bikeRentalCount": 450,
-    "searchIndexCount": 52608
+    "searchIndexCount": 65130
   },
   "sources": [
     "AWS Open Data Terrarium DEM (z=15)",

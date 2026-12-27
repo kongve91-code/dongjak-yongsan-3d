@@ -239,7 +239,10 @@ export class RoadAndCourseRenderer {
       return { pts: rd.pts, halfW, yOff };
     });
     const roadMesh = buildRibbonMesh(roadPolys, sampler, roadMat);
-    if (roadMesh) this.group.add(roadMesh);
+    if (roadMesh) {
+      roadMesh.receiveShadow = true;
+      this.group.add(roadMesh);
+    }
 
     // 2. 3D Han River Terracotta-Red Cycleway Ribbons (1 merged indexed mesh!)
     const cycleMat = new THREE.MeshStandardMaterial({
@@ -289,7 +292,10 @@ export class RoadAndCourseRenderer {
     };
     const cyclePolys = vectors.cycleways.map((cw) => ({ pts: cw.pts, halfW: 1.35, yOff: 0.34 }));
     const cycleMesh = buildRibbonMesh(cyclePolys, sampler, cycleMat);
-    if (cycleMesh) this.group.add(cycleMesh);
+    if (cycleMesh) {
+      cycleMesh.receiveShadow = true;
+      this.group.add(cycleMesh);
+    }
 
     // 3. Instanced 3D Streetlights along primary/trunk roads & cycleways (2 draw calls!)
     this.lampHeadMat = new THREE.MeshBasicMaterial({ color: 0xdbeafe });

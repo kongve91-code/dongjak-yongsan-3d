@@ -94,22 +94,20 @@ export class BridgesAndLandmarks {
       this.fountainGroup.visible = false;
     }
 
-    // 2. Iconic Dongjak-gu & Yongsan-gu Landmarks (real coordinates & silhouettes)
+    // 2. Iconic Dongjak · Yeouido · Yongsan Landmarks (real OSM footprints render bodies; add non-overlapping signature roofs, domes, gates & beacons!)
     this.buildNSeoulTower(meta, sampler);
     this.buildNodeulseomComplex(meta, sampler);
-    this.buildAmorepacificHQ(meta, sampler);
-    this.buildRaemianCaelitus(meta, sampler);
-    this.buildDragonCityAndYongsanStation(meta, sampler);
     this.buildNationalMuseum(meta, sampler);
     this.buildSeoulNationalCemetery(meta, sampler);
     this.buildNoryangjinFishMarket(meta, sampler);
-    this.buildCAU310(meta, sampler);
-    this.build63Square(meta, sampler);
-    this.buildHybeHQ(meta, sampler);
     this.buildWarMemorial(meta, sampler);
-    this.buildYongsanStationIpark(meta, sampler);
+    this.buildNationalAssemblyDome(meta, sampler);
+    this.buildTheHyundaiSeoulRoof(meta, sampler);
+    this.buildParc1RedColumns();
+    this.buildRaemianTwinParkDetails(meta, sampler);
+    this.buildLandmarkBeacons(meta, sampler);
 
-    // 3. Animated Han River Cruise Ferries (한강 유람선 — 3 vessels!)
+    // 3. Animated Han River Cruise Ferries (한강 유람선 — 4 vessels spanning Yeouido ↔ Banpo!)
     this.spawnRiverFerries(meta);
   }
 
@@ -138,9 +136,11 @@ export class BridgesAndLandmarks {
         ? 0xdce4ec
         : br.style === 'arch_dongjak'
           ? 0x5f8f99
-          : br.style === 'rail_truss'
-            ? 0x6c7a89
-            : 0x9aa4b2
+          : br.style === 'arch_seogang'
+            ? 0xb91c1c
+            : br.style === 'rail_truss'
+              ? 0x6c7a89
+              : 0x9aa4b2
     );
 
     const pushQuad = (
@@ -176,8 +176,8 @@ export class BridgesAndLandmarks {
       // Top deck (slightly above sampled y? No: exact y so bike tires touch perfectly!)
       pushQuad(aL, bL, bR, aR, up, colTop);
 
-      // Terracotta bike lane stripes along both outer edges of Hangang, Dongjak & Jamsu bridges!
-      if (br.style === 'arch_hangang' || br.style === 'arch_dongjak' || isJamsu) {
+      // Terracotta bike lane stripes along outer edges of Hangang, Dongjak, Jamsu & Mapo bridges!
+      if (br.style === 'arch_hangang' || br.style === 'arch_dongjak' || isJamsu || br.id === 'mapo') {
         const bw = Math.min(3.2, hw * 0.2);
         const yB = 0.06;
         // Left bike strip
@@ -362,6 +362,24 @@ export class BridgesAndLandmarks {
         tower.position.y -= 1.0;
         this.group.add(tower);
       }
+    }
+
+    // Signature Crimson-Red Tied Steel Arches for Seogang Bridge (서강대교 붉은 아치!)
+    if (br.style === 'arch_seogang') {
+      const redArchMat = new THREE.MeshStandardMaterial({
+        color: 0xdc2626,
+        roughness: 0.34,
+        metalness: 0.48,
+        emissive: new THREE.Color(0x000000),
+      });
+      this.archAccentMats.push(redArchMat);
+      this.addSteelArch(curve, 0.28, 0.72, hw - 1.0, 38, redArchMat, 1.55);
+      this.addSteelArch(curve, 0.28, 0.72, -(hw - 1.0), 38, redArchMat, 1.55);
+      // Secondary flanking low crimson ribs
+      this.addSteelArch(curve, 0.14, 0.28, hw - 1.0, 14, redArchMat, 1.05);
+      this.addSteelArch(curve, 0.14, 0.28, -(hw - 1.0), 14, redArchMat, 1.05);
+      this.addSteelArch(curve, 0.72, 0.86, hw - 1.0, 14, redArchMat, 1.05);
+      this.addSteelArch(curve, 0.72, 0.86, -(hw - 1.0), 14, redArchMat, 1.05);
     }
 
     // Hangang Rail Bridge continuous steel trusses
@@ -596,71 +614,6 @@ export class BridgesAndLandmarks {
     this.group.add(g);
   }
 
-  private buildAmorepacificHQ(meta: WorldMeta, sampler: WorldSampler) {
-    const [x, z] = latLonToWorld(meta, 37.5287, 126.9686);
-    const y = sampler.sampleTerrain(x, z);
-    const g = new THREE.Group();
-    g.position.set(x, y - 1, z);
-    const whiteMat = new THREE.MeshStandardMaterial({ color: 0xf1f5f9, roughness: 0.38, metalness: 0.25 });
-    const glassMat = new THREE.MeshStandardMaterial({ color: 0x93c5fd, roughness: 0.18, metalness: 0.65 });
-    // Iconic hollow white cube with 3 elevated courtyard gardens
-    const base = new THREE.Mesh(new THREE.BoxGeometry(84, 18, 84), glassMat);
-    base.position.y = 9;
-    const crown = new THREE.Mesh(new THREE.BoxGeometry(86, 20, 86), whiteMat);
-    crown.position.y = 98;
-    const corners = [
-      [-31, -31], [31, -31], [-31, 31], [31, 31],
-    ];
-    for (const [cx, cz] of corners) {
-      const col = new THREE.Mesh(new THREE.BoxGeometry(24, 92, 24), whiteMat);
-      col.position.set(cx, 54, cz);
-      g.add(col);
-    }
-    g.add(base, crown);
-    this.group.add(g);
-  }
-
-  private buildRaemianCaelitus(meta: WorldMeta, sampler: WorldSampler) {
-    const [x, z] = latLonToWorld(meta, 37.5179, 126.9735);
-    const y = sampler.sampleTerrain(x, z);
-    const g = new THREE.Group();
-    g.position.set(x, y - 1, z);
-    const mat = new THREE.MeshStandardMaterial({ color: 0xcbd5e1, roughness: 0.32, metalness: 0.45 });
-    const bridgeGlow = new THREE.MeshBasicMaterial({ color: 0xbae6fd });
-    this.beaconLights.push(bridgeGlow);
-    // 3 towers + skybridge at 17th floor (~62m)
-    const offsets = [-68, 0, 68];
-    const heights = [196, 178, 162];
-    for (let i = 0; i < 3; i++) {
-      const t = new THREE.Mesh(new THREE.BoxGeometry(24, heights[i], 28), mat);
-      t.position.set(offsets[i], heights[i] * 0.5, 0);
-      g.add(t);
-    }
-    const sky = new THREE.Mesh(new THREE.BoxGeometry(156, 7.5, 11), bridgeGlow);
-    sky.position.set(0, 64, 0);
-    g.add(sky);
-    this.group.add(g);
-  }
-
-  private buildDragonCityAndYongsanStation(meta: WorldMeta, sampler: WorldSampler) {
-    // Dragon City 3 linked towers near Yongsan Station west side
-    const [dx, dz] = latLonToWorld(meta, 37.5320, 126.9602);
-    const dy = sampler.sampleTerrain(dx, dz);
-    const dg = new THREE.Group();
-    dg.position.set(dx, dy - 1, dz);
-    const mat = new THREE.MeshStandardMaterial({ color: 0x94a3b8, roughness: 0.28, metalness: 0.58 });
-    const t1 = new THREE.Mesh(new THREE.BoxGeometry(34, 150, 26), mat);
-    t1.position.set(-42, 75, 0);
-    const t2 = new THREE.Mesh(new THREE.BoxGeometry(34, 132, 26), mat);
-    t2.position.set(0, 66, 0);
-    const t3 = new THREE.Mesh(new THREE.BoxGeometry(34, 120, 26), mat);
-    t3.position.set(42, 60, 0);
-    const sky = new THREE.Mesh(new THREE.BoxGeometry(92, 12, 22), new THREE.MeshStandardMaterial({ color: 0xe2e8f0, metalness: 0.6 }));
-    sky.position.set(-20, 116, 0);
-    dg.add(t1, t2, t3, sky);
-    this.group.add(dg);
-  }
-
   private buildNationalMuseum(meta: WorldMeta, sampler: WorldSampler) {
     const [x, z] = latLonToWorld(meta, 37.5239, 126.9804);
     const y = sampler.sampleTerrain(x, z);
@@ -671,10 +624,8 @@ export class BridgesAndLandmarks {
     wingW.position.set(-96, 12, 0);
     const wingE = new THREE.Mesh(new THREE.BoxGeometry(165, 24, 38), stone);
     wingE.position.set(96, 12, 0);
-    // Open central portal roof spanning East & West wings
     const roof = new THREE.Mesh(new THREE.BoxGeometry(360, 5, 42), stone);
     roof.position.set(0, 25, 0);
-    // Mirror Pond (거울못)
     const pond = new THREE.Mesh(
       new THREE.PlaneGeometry(240, 66),
       new THREE.MeshStandardMaterial({ color: 0x1e6091, roughness: 0.12, metalness: 0.7 })
@@ -719,67 +670,6 @@ export class BridgesAndLandmarks {
     this.group.add(g);
   }
 
-  private buildCAU310(meta: WorldMeta, sampler: WorldSampler) {
-    const [x, z] = latLonToWorld(meta, 37.5038, 126.9574);
-    const y = sampler.sampleTerrain(x, z);
-    const mat = new THREE.MeshStandardMaterial({ color: 0x2563eb, roughness: 0.38, metalness: 0.35 });
-    const glass = new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.3 });
-    const g = new THREE.Group();
-    g.position.set(x, y - 1, z);
-    const main = new THREE.Mesh(new THREE.BoxGeometry(108, 42, 46), glass);
-    main.position.y = 21;
-    const accent = new THREE.Mesh(new THREE.BoxGeometry(110, 6, 48), mat);
-    accent.position.y = 43;
-    g.add(main, accent);
-    this.group.add(g);
-  }
-
-  private build63Square(meta: WorldMeta, sampler: WorldSampler) {
-    const [x, z] = latLonToWorld(meta, 37.5194, 126.9403);
-    const y = sampler.sampleTerrain(x, z);
-    const goldMat = new THREE.MeshStandardMaterial({
-      color: 0xd4a43f,
-      roughness: 0.22,
-      metalness: 0.85,
-      emissive: new THREE.Color(0x3a2806),
-      emissiveIntensity: 0.2,
-    });
-    const g = new THREE.Group();
-    g.position.set(x, y - 2, z);
-    const body = new THREE.Mesh(new THREE.BoxGeometry(48, 250, 32), goldMat);
-    body.position.y = 125;
-    g.add(body);
-    this.addAviationBeacon(g, 0, 252, 0);
-    this.group.add(g);
-  }
-
-  private addAviationBeacon(parent: THREE.Group, x: number, y: number, z: number) {
-    const mat = new THREE.MeshBasicMaterial({ color: 0xff2222 });
-    const bulb = new THREE.Mesh(new THREE.SphereGeometry(1.4, 8, 8), mat);
-    bulb.position.set(x, y, z);
-    parent.add(bulb);
-    this.aviationBeacons.push(mat);
-  }
-
-  private buildHybeHQ(meta: WorldMeta, sampler: WorldSampler) {
-    const [x, z] = latLonToWorld(meta, 37.5246, 126.9642);
-    const y = sampler.sampleTerrain(x, z);
-    const g = new THREE.Group();
-    g.position.set(x, y - 1, z);
-    const darkMat = new THREE.MeshStandardMaterial({ color: 0x1e242b, roughness: 0.34, metalness: 0.65 });
-    const louverMat = new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.45, metalness: 0.55 });
-    const body = new THREE.Mesh(new THREE.BoxGeometry(58, 84, 34), darkMat);
-    body.position.y = 42;
-    g.add(body);
-    for (let h = 14; h < 80; h += 12) {
-      const band = new THREE.Mesh(new THREE.BoxGeometry(59, 1.4, 35), louverMat);
-      band.position.y = h;
-      g.add(band);
-    }
-    this.addAviationBeacon(g, 24, 85.5, 12);
-    this.group.add(g);
-  }
-
   private buildWarMemorial(meta: WorldMeta, sampler: WorldSampler) {
     const [x, z] = latLonToWorld(meta, 37.5366, 126.9771);
     const y = sampler.sampleTerrain(x, z);
@@ -796,29 +686,245 @@ export class BridgesAndLandmarks {
     this.group.add(g);
   }
 
-  private buildYongsanStationIpark(meta: WorldMeta, sampler: WorldSampler) {
-    const [x, z] = latLonToWorld(meta, 37.5299, 126.9648);
-    const y = sampler.sampleTerrain(x, z);
+  private buildNationalAssemblyDome(meta: WorldMeta, _sampler: WorldSampler) {
+    // 국회의사당 — iconic copper-mint dome capping the exact real OSM 64-gon drum (cx=-3874.5, cz=-1586.8, baseY=94.9, topY=112.9)
+    const [x, z] = latLonToWorld(meta, 37.53190, 126.91415);
     const g = new THREE.Group();
-    g.position.set(x, y - 1, z);
-    const shell = new THREE.MeshStandardMaterial({ color: 0xcbd5e1, roughness: 0.28, metalness: 0.52 });
-    const turf = new THREE.MeshStandardMaterial({ color: 0x16a34a, roughness: 0.85 });
-    const glass = new THREE.MeshStandardMaterial({ color: 0x38bdf8, roughness: 0.14, metalness: 0.82 });
-    const base = new THREE.Mesh(new THREE.BoxGeometry(155, 36, 86), shell);
-    base.position.y = 18;
-    const frontGlass = new THREE.Mesh(new THREE.BoxGeometry(132, 26, 88), glass);
-    frontGlass.position.y = 19;
-    const court1 = new THREE.Mesh(new THREE.PlaneGeometry(42, 24), turf);
-    court1.rotation.x = -Math.PI / 2;
-    court1.position.set(-28, 36.4, 0);
-    const court2 = court1.clone();
-    court2.position.set(28, 36.4, 0);
-    g.add(base, frontGlass, court1, court2);
+    g.position.set(x, 111.0, z);
+
+    const mintDomeMat = new THREE.MeshStandardMaterial({
+      color: 0x43a697,
+      roughness: 0.34,
+      metalness: 0.28,
+    });
+    const trimMat = new THREE.MeshStandardMaterial({ color: 0x33756c, roughness: 0.40, metalness: 0.34 });
+
+    // Lower collar wrapping cleanly over the top rim of the real OSM drum (no double drum!)
+    const ring = new THREE.Mesh(new THREE.CylinderGeometry(31.5, 31.8, 3.2, 36), trimMat);
+    ring.position.y = 1.6;
+
+    const dome = new THREE.Mesh(
+      new THREE.SphereGeometry(30.8, 36, 20, 0, Math.PI * 2, 0, Math.PI * 0.5),
+      mintDomeMat
+    );
+    dome.scale.set(1, 0.72, 1);
+    dome.position.y = 2.6;
+    dome.castShadow = true;
+
+    const finial = new THREE.Mesh(new THREE.CylinderGeometry(1.2, 2.8, 7.0, 12), trimMat);
+    finial.position.y = 26.2;
+
+    g.add(ring, dome, finial);
     this.group.add(g);
+  }
+
+  private buildTheHyundaiSeoulRoof(meta: WorldMeta, sampler: WorldSampler) {
+    // 더현대 서울 — signature crimson-red external suspension crane masts & central glass skylight (topY=45.3m!)
+    const [x, z] = latLonToWorld(meta, 37.52605, 126.92825);
+    const groundY = sampler.sampleTerrain(x, z);
+    const g = new THREE.Group();
+    g.position.set(x, Math.max(groundY + 28.8, 45.1), z);
+    g.rotation.y = 0.66; // Match Yeouido street grid (~38 deg)
+
+    const redSteel = new THREE.MeshStandardMaterial({ color: 0xc81e1e, roughness: 0.34, metalness: 0.50 });
+    const glassMat = new THREE.MeshStandardMaterial({
+      color: 0xdbeafe,
+      roughness: 0.14,
+      metalness: 0.45,
+      transparent: true,
+      opacity: 0.74,
+    });
+    const mastX = [-54, 0, 54];
+    for (const mx of mastX) {
+      const mL = new THREE.Mesh(new THREE.BoxGeometry(2.8, 28, 2.8), redSteel);
+      mL.position.set(mx, 14, -34);
+      const mR = new THREE.Mesh(new THREE.BoxGeometry(2.8, 28, 2.8), redSteel);
+      mR.position.set(mx, 14, 34);
+      const beam = new THREE.Mesh(new THREE.BoxGeometry(2.6, 2.6, 70), redSteel);
+      beam.position.set(mx, 27.5, 0);
+      mL.castShadow = true;
+      mR.castShadow = true;
+      g.add(mL, mR, beam);
+    }
+    const longBeamW = new THREE.Mesh(new THREE.BoxGeometry(112, 2.4, 2.4), redSteel);
+    longBeamW.position.set(0, 27.5, -34);
+    const longBeamE = new THREE.Mesh(new THREE.BoxGeometry(112, 2.4, 2.4), redSteel);
+    longBeamE.position.set(0, 27.5, 34);
+    const skylight = new THREE.Mesh(new THREE.BoxGeometry(92, 1.8, 52), glassMat);
+    skylight.position.set(0, 1.5, 0);
+    g.add(longBeamW, longBeamE, skylight);
+    this.group.add(g);
+  }
+
+  private buildParc1RedColumns() {
+    // Richard Rogers signature crimson-red corner mega-columns & rooftop crown beams on Parc1 Tower 1 & Tower 2 (NH금융타워)!
+    const redMat = new THREE.MeshStandardMaterial({ color: 0xc81e1e, roughness: 0.34, metalness: 0.48 });
+    const towers: { corners: [number, number][]; y0: number; y1: number }[] = [
+      {
+        corners: [
+          [-2716.3, -1044.5],
+          [-2687.8, -1008.7],
+          [-2715.1, -971.4],
+          [-2756.1, -1013.1],
+        ],
+        y0: 16.5,
+        y1: 344.5,
+      },
+      {
+        corners: [
+          [-2660.8, -1087.7],
+          [-2632.3, -1051.9],
+          [-2659.6, -1014.6],
+          [-2700.6, -1056.3],
+        ],
+        y0: 22.0,
+        y1: 289.8,
+      },
+    ];
+    for (const tw of towers) {
+      const h = tw.y1 - tw.y0;
+      const colGeom = new THREE.BoxGeometry(3.8, h, 3.8);
+      for (const [cx, cz] of tw.corners) {
+        const col = new THREE.Mesh(colGeom, redMat);
+        col.position.set(cx, tw.y0 + h * 0.5, cz);
+        col.rotation.y = 0.66;
+        col.castShadow = true;
+        this.group.add(col);
+      }
+      // Red crown perimeter beams connecting the 4 corner mega-columns at the top
+      for (let i = 0; i < 4; i++) {
+        const a = tw.corners[i];
+        const b = tw.corners[(i + 1) % 4];
+        const dx = b[0] - a[0];
+        const dz = b[1] - a[1];
+        const len = Math.hypot(dx, dz);
+        const beam = new THREE.Mesh(new THREE.BoxGeometry(len + 3.2, 3.6, 3.6), redMat);
+        beam.position.set((a[0] + b[0]) * 0.5, tw.y1 - 1.2, (a[1] + b[1]) * 0.5);
+        beam.rotation.y = -Math.atan2(dz, dx);
+        this.group.add(beam);
+      }
+    }
+  }
+
+  private buildRaemianTwinParkDetails(meta: WorldMeta, sampler: WorldSampler) {
+    // 본동 래미안트윈파크 — grand entrance gate (문주) at 노량진로23가길 + manicured courtyard trees
+    const [gx, gz] = latLonToWorld(meta, 37.51328, 126.95162);
+    const gy = sampler.sampleTerrain(gx, gz);
+    const gate = new THREE.Group();
+    gate.position.set(gx, gy - 0.3, gz);
+    gate.rotation.y = -0.35;
+
+    const stoneMat = new THREE.MeshStandardMaterial({ color: 0x3b3530, roughness: 0.58, metalness: 0.16 });
+    const bronzeMat = new THREE.MeshStandardMaterial({ color: 0x8f7a5a, roughness: 0.38, metalness: 0.45 });
+    const tealAccent = new THREE.MeshStandardMaterial({ color: 0x0d9488, roughness: 0.32, metalness: 0.35 });
+
+    const pillarL = new THREE.Mesh(new THREE.BoxGeometry(3.2, 10.6, 2.8), stoneMat);
+    pillarL.position.set(-10.5, 2.5, 0);
+    pillarL.castShadow = true;
+    const pillarR = new THREE.Mesh(new THREE.BoxGeometry(3.2, 10.6, 2.8), stoneMat);
+    pillarR.position.set(10.5, 2.5, 0);
+    pillarR.castShadow = true;
+    const lintel = new THREE.Mesh(new THREE.BoxGeometry(25.2, 2.2, 3.2), bronzeMat);
+    lintel.position.set(0, 7.8, 0);
+    lintel.castShadow = true;
+    const stripe = new THREE.Mesh(new THREE.BoxGeometry(25.4, 0.55, 3.35), tealAccent);
+    stripe.position.set(0, 8.95, 0);
+
+    // Subtle illuminated gate sign texture ("RAEMIAN TWIN PARK")
+    const c = document.createElement('canvas');
+    c.width = 512;
+    c.height = 64;
+    const ctx = c.getContext('2d')!;
+    ctx.fillStyle = '#2d2824';
+    ctx.fillRect(0, 0, 512, 64);
+    ctx.fillStyle = '#e8d8b8';
+    ctx.font = 'bold 30px "Malgun Gothic", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('RAEMIAN TWIN PARK', 256, 33);
+    const signTex = new THREE.CanvasTexture(c);
+    signTex.colorSpace = THREE.SRGBColorSpace;
+    const signMat = new THREE.MeshBasicMaterial({ map: signTex });
+    const signFront = new THREE.Mesh(new THREE.PlaneGeometry(16, 1.8), signMat);
+    signFront.position.set(0, 7.8, 1.66);
+    const signBack = signFront.clone();
+    signBack.rotation.y = Math.PI;
+    signBack.position.z = -1.66;
+
+    gate.add(pillarL, pillarR, lintel, stripe, signFront, signBack);
+    this.group.add(gate);
+
+    // Landscaped courtyard trees carefully placed in open plaza pockets between 101동∼105동
+    const treeCoords: [number, number, number][] = [
+      [37.51445, 126.95118, 1.05],
+      [37.51422, 126.95088, 0.92],
+      [37.51395, 126.95062, 1.12],
+      [37.51378, 126.95138, 0.95],
+      [37.51358, 126.95092, 1.0],
+      [37.51348, 126.95142, 0.85],
+      [37.51468, 126.95074, 0.98],
+      [37.51412, 126.95155, 1.08],
+      [37.51366, 126.95035, 0.92],
+      [37.51434, 126.95025, 1.04],
+      [37.51335, 126.95066, 0.88],
+      [37.51452, 126.95148, 0.96],
+    ];
+    const trunkMat = new THREE.MeshStandardMaterial({ color: 0x5c4636, roughness: 0.92 });
+    const leafMatA = new THREE.MeshStandardMaterial({ color: 0x3b733e, roughness: 0.88 });
+    const leafMatB = new THREE.MeshStandardMaterial({ color: 0x4b7f41, roughness: 0.88 });
+    for (let i = 0; i < treeCoords.length; i++) {
+      const [la, lo, sc] = treeCoords[i];
+      const [tx, tz] = latLonToWorld(meta, la, lo);
+      const ty = sampler.sampleTerrain(tx, tz);
+      const t = new THREE.Group();
+      t.position.set(tx, ty - 0.1, tz);
+      const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.28 * sc, 0.42 * sc, 3.6 * sc, 6), trunkMat);
+      trunk.position.y = 1.8 * sc;
+      const crown = new THREE.Mesh(new THREE.DodecahedronGeometry(3.1 * sc, 0), i % 2 === 0 ? leafMatA : leafMatB);
+      crown.position.y = 4.9 * sc;
+      crown.scale.set(1, 0.86, 1);
+      crown.castShadow = true;
+      t.add(trunk, crown);
+      this.group.add(t);
+    }
+  }
+
+  private buildLandmarkBeacons(meta: WorldMeta, sampler: WorldSampler) {
+    // Non-overlapping aviation warning beacons at exact DY3B topY elevations of iconic skyscrapers
+    const absBeacons: [number, number, number][] = [
+      [37.51983, 126.94023, 287], // 63스퀘어 (topY=285.5)
+      [37.52660, 126.92728, 346], // 파크원 타워1 (topY=343.2)
+      [37.52500, 126.92584, 302], // Three IFC (topY=300.2)
+    ];
+    for (const [la, lo, yAbs] of absBeacons) {
+      const [bx, bz] = latLonToWorld(meta, la, lo);
+      this.addAviationBeacon(this.group, bx, yAbs, bz);
+    }
+    const relBeacons: [number, number, number][] = [
+      [37.5179, 126.9735, 199], // 래미안 첼리투스
+      [37.5320, 126.9602, 156], // 서울드래곤시티
+      [37.5287, 126.9686, 111], // 아모레퍼시픽
+      [37.5246, 126.9642, 87],  // HYBE 용산
+    ];
+    for (const [la, lo, h] of relBeacons) {
+      const [bx, bz] = latLonToWorld(meta, la, lo);
+      const by = sampler.sampleTerrain(bx, bz);
+      this.addAviationBeacon(this.group, bx, by + h, bz);
+    }
+  }
+
+  private addAviationBeacon(parent: THREE.Object3D, x: number, y: number, z: number) {
+    const mat = new THREE.MeshBasicMaterial({ color: 0xff2222 });
+    const bulb = new THREE.Mesh(new THREE.SphereGeometry(1.5, 8, 8), mat);
+    bulb.position.set(x, y, z);
+    parent.add(bulb);
+    this.aviationBeacons.push(mat);
   }
 
   private spawnRiverFerries(meta: WorldMeta) {
     const waypoints: [number, number][] = [
+      [37.5355, 126.9245], // Yeouido National Assembly riverside
+      [37.5320, 126.9345], // Yeouido Parc1/Mapo Bridge
       [37.5270, 126.9420],
       [37.5205, 126.9510],
       [37.5150, 126.9590],
@@ -845,9 +951,10 @@ export class BridgesAndLandmarks {
     });
 
     const configs: { p: number; dir: 1 | -1; spd: number }[] = [
-      { p: 0.18, dir: 1, spd: 0.0085 },
-      { p: 0.56, dir: -1, spd: 0.0075 },
-      { p: 0.82, dir: -1, spd: 0.008 },
+      { p: 0.14, dir: 1, spd: 0.0075 },
+      { p: 0.36, dir: -1, spd: 0.007 },
+      { p: 0.62, dir: 1, spd: 0.0068 },
+      { p: 0.85, dir: -1, spd: 0.0072 },
     ];
     for (const cfg of configs) {
       const f = new THREE.Group();

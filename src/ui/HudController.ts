@@ -28,6 +28,7 @@ export interface HudCallbacks {
   onToggleSigns: () => boolean;
   onToggleQuality?: () => 'eco' | 'high';
   onFocusBuilding: (bIdx: number, mode: SimMode) => void;
+  onFocusLatLonBuilding?: (lat: number, lon: number, mode: SimMode) => void;
   onFocusStore: (sIdx: number) => void;
   onCloseInspector: () => void;
 }
@@ -193,6 +194,9 @@ export class HudController {
     };
     drawPoly(this.vectors.dongjakRings, 'rgba(6,182,212,0.16)', 'rgba(6,182,212,0.85)');
     drawPoly(this.vectors.yongsanRings, 'rgba(245,158,11,0.16)', 'rgba(245,158,11,0.85)');
+    if (this.vectors.yeouidoRings) {
+      drawPoly(this.vectors.yeouidoRings, 'rgba(16,185,129,0.20)', 'rgba(52,211,153,0.9)');
+    }
 
     // Cycleways
     ctx.strokeStyle = 'rgba(244,63,94,0.55)';
@@ -230,6 +234,9 @@ export class HudController {
     const [ysx, ysy] = this.worldToMini(...latLonToWorld(this.meta, 37.535, 126.978));
     ctx.fillStyle = '#fcd34d';
     ctx.fillText('용산구', ysx, ysy);
+    const [ydx, ydy] = this.worldToMini(...latLonToWorld(this.meta, 37.526, 126.924));
+    ctx.fillStyle = '#6ee7b7';
+    ctx.fillText('여의도', ydx, ydy);
   }
 
   private buildCourseList() {
@@ -422,7 +429,9 @@ export class HudController {
         bBike.addEventListener('click', (ev) => {
           ev.stopPropagation();
           if (m.storeIdx !== undefined) this.cb.onFocusStore(m.storeIdx);
-          else this.cb.onTeleportLatLon(m.lat, m.lon, 'bicycle');
+          else if (m.kind !== '행정동' && m.kind !== '지하철역' && this.cb.onFocusLatLonBuilding) {
+            this.cb.onFocusLatLonBuilding(m.lat, m.lon, 'bicycle');
+          } else this.cb.onTeleportLatLon(m.lat, m.lon, 'bicycle');
           this.elSearchResults.classList.add('hidden');
           this.elSearch.blur();
         });
@@ -432,17 +441,22 @@ export class HudController {
         bFly.textContent = '비행';
         bFly.addEventListener('click', (ev) => {
           ev.stopPropagation();
-          this.cb.onTeleportLatLon(m.lat, m.lon, 'flight');
+          if (m.storeIdx === undefined && m.kind !== '행정동' && m.kind !== '지하철역' && this.cb.onFocusLatLonBuilding) {
+            this.cb.onFocusLatLonBuilding(m.lat, m.lon, 'flight');
+          } else this.cb.onTeleportLatLon(m.lat, m.lon, 'flight');
           this.elSearchResults.classList.add('hidden');
           this.elSearch.blur();
         });
         acts.append(bBike, bFly);
         row.append(left, acts);
         row.addEventListener('click', () => {
-          if (m.storeIdx !== undefined && !this.elModeFlight.classList.contains('active')) {
+          const targetMode: SimMode = this.elModeFlight.classList.contains('active') ? 'flight' : 'bicycle';
+          if (m.storeIdx !== undefined && targetMode === 'bicycle') {
             this.cb.onFocusStore(m.storeIdx);
+          } else if (m.storeIdx === undefined && m.kind !== '행정동' && m.kind !== '지하철역' && this.cb.onFocusLatLonBuilding) {
+            this.cb.onFocusLatLonBuilding(m.lat, m.lon, targetMode);
           } else {
-            this.cb.onTeleportLatLon(m.lat, m.lon, this.elModeFlight.classList.contains('active') ? 'flight' : 'bicycle');
+            this.cb.onTeleportLatLon(m.lat, m.lon, targetMode);
           }
           this.elSearchResults.classList.add('hidden');
           this.elSearch.blur();
@@ -503,9 +517,9 @@ export class HudController {
     }
     this.inspectedBldIdx = bIdx;
     const dist = bData.districtCode[bIdx];
-    const distLabel = dist === 1 ? '동작구' : dist === 2 ? '용산구' : '인접구';
+    const distLabel = dist === 1 ? '동작구' : dist === 2 ? '용산구' : dist === 3 ? '여의도' : '인접구';
     this.elInspBadge.textContent = distLabel;
-    this.elInspBadge.className = `district-tag ${dist === 1 ? 'dj' : dist === 2 ? 'ys' : 'other'}`;
+    this.elInspBadge.className = `district-tag ${dist === 1 ? 'dj' : dist === 2 ? 'ys' : dist === 3 ? 'yd' : 'other'}`;
 
     const road = sm && sm.bRoad[bIdx] >= 0 ? sm.roads[sm.bRoad[bIdx]] : '';
     const roadNo = sm ? (sm.bRoadNo[bIdx] || '') : '';
@@ -656,7 +670,7 @@ export class HudController {
       };
 
       setTxt('dist', this.elDistrict, district);
-      const distCls = `district-tag ${district === '동작구' ? 'dj' : district === '용산구' ? 'ys' : 'other'}`;
+      const distCls = `district-tag ${district === '동작구' ? 'dj' : district === '용산구' ? 'ys' : district === '여의도' ? 'yd' : 'other'}`;
       if (this.lastTextCache['distCls'] !== distCls) {
         this.lastTextCache['distCls'] = distCls;
         this.elDistrict.className = distCls;
@@ -664,7 +678,7 @@ export class HudController {
       setTxt('dong', this.elDong, dong);
       setTxt('surf', this.elSurface, surfaceName || (mode === 'flight' ? '서울 상공' : '일반도로'));
 
-      if (this.lastDistrict && this.lastDistrict !== district && (district === '동작구' || district === '용산구')) {
+      if (this.lastDistrict && this.lastDistrict !== district && (district === '동작구' || district === '용산구' || district === '여의도')) {
         this.elToast.textContent = `${this.lastDistrict} ▶ ${district} 진입! (${dong})`;
         this.elToast.classList.remove('hidden');
         this.toastTimer = 3.2;

@@ -192,7 +192,7 @@ def fetch_seoul_bld_district(district_name: str):
         "infId": "OA-22424",
         "serviceKind": "0",
         "pageNo": "1",
-        "gridTotalCnt": "35000",
+        "gridTotalCnt": "60000",
         "ssUserId": "SAMPLE_VIEW",
         "strWhere": "",
         "strOrderby": "",
@@ -330,7 +330,7 @@ def _normalize_bld_row(r):
             year = yr
 
     return {
-        "sgg": "동작구" if "동작" in sgg else ("용산구" if "용산" in sgg else sgg),
+        "sgg": "동작구" if "동작" in sgg else ("용산구" if "용산" in sgg else ("영등포구" if "영등포" in sgg else sgg)),
         "dong": dong,
         "rd": road,
         "rno": rno,
@@ -352,13 +352,16 @@ def _normalize_bld_row(r):
 
 
 def fetch_seoul_buildings():
-    if BLD_OUT.exists() and BLD_OUT.stat().st_size > 1_000_000:
+    if BLD_OUT.exists() and BLD_OUT.stat().st_size > 2_000_000:
         data = json.loads(BLD_OUT.read_text(encoding="utf-8"))
-        print(f"[cache] kr_bld_registry.json reused ({len(data)} rows)")
-        return len(data)
+        has_ydp = any(r.get("sgg") == "영등포구" for r in data[:5000]) or any(r.get("sgg") == "영등포구" for r in data[-5000:])
+        if len(data) >= 65000 and has_ydp:
+            print(f"[cache] kr_bld_registry.json reused ({len(data)} rows, 3 districts)")
+            return len(data)
+        print(f"[cache] kr_bld_registry.json incomplete (rows={len(data)}, has_ydp={has_ydp}), re-fetching 3 districts...")
 
     all_rows = []
-    for gu in ["동작구", "용산구"]:
+    for gu in ["동작구", "용산구", "영등포구"]:
         all_rows.extend(fetch_seoul_bld_district(gu))
     print(f"[bld] Saved kr_bld_registry.json: {len(all_rows)} total records")
     BLD_OUT.write_text(json.dumps(all_rows, ensure_ascii=False), encoding="utf-8")

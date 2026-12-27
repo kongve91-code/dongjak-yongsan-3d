@@ -400,6 +400,103 @@ async function buildTerrain(waterPolys, nodeulseomRings) {
 // =========================================================================
 // 3. Aerial Ortho (Esri z=16)
 // =========================================================================
+async function buildHdAerialOrthoZ17() {
+  const westPath = path.join(OUT_DIR, 'aerial_ortho_west.jpg');
+  const eastPath = path.join(OUT_DIR, 'aerial_ortho_east.jpg');
+  if (
+    fs.existsSync(westPath) && fs.statSync(westPath).size > 800000 &&
+    fs.existsSync(eastPath) && fs.statSync(eastPath).size > 800000
+  ) {
+    console.log(
+      `[ortho-z17] Reusing west (${(fs.statSync(westPath).size / 1024 / 1024).toFixed(2)} MB) & east (${(fs.statSync(eastPath).size / 1024 / 1024).toFixed(2)} MB)`
+    );
+    return;
+  }
+
+  const z = 17;
+  const xMin = Math.floor(lonToTileX(MIN_LON, z));
+  const xMax = Math.floor(lonToTileX(MAX_LON, z));
+  const yMin = Math.floor(latToTileY(MAX_LAT, z));
+  const yMax = Math.floor(latToTileY(MIN_LAT, z));
+  const cols = xMax - xMin + 1;
+  const rows = yMax - yMin + 1;
+  const coords = [];
+  for (let y = yMin; y <= yMax; y++) {
+    for (let x = xMin; x <= xMax; x++) coords.push([x, y]);
+  }
+  console.log(`[ortho-z17] Downloading/reading ${coords.length} Esri z=17 tiles (${cols}x${rows})...`);
+
+  const mosaicW = cols * 256;
+  const mosaicH = rows * 256;
+  const mosaicBuf = Buffer.alloc(mosaicW * mosaicH * 3, 128);
+  let done = 0;
+
+  await mapPool(coords, 16, async ([x, y]) => {
+    const dir = path.join(CACHE_DIR, 'esri', String(z), String(x));
+    fs.mkdirSync(dir, { recursive: true });
+    const fp = path.join(dir, `${y}.jpg`);
+    let jpg;
+    if (fs.existsSync(fp) && fs.statSync(fp).size > 600) {
+      jpg = fs.readFileSync(fp);
+    } else {
+      const res = await fetchWithRetry(
+        `https://services.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/${z}/${y}/${x}`,
+        {},
+        4,
+        20000
+      );
+      jpg = Buffer.from(await res.arrayBuffer());
+      fs.writeFileSync(fp, jpg);
+    }
+    const { data, info } = await sharp(jpg).removeAlpha().raw().toBuffer({ resolveWithObject: true });
+    const ox = (x - xMin) * 256;
+    const oy = (y - yMin) * 256;
+    const copyW = Math.min(256, info.width);
+    const copyH = Math.min(256, info.height);
+    for (let ry = 0; ry < copyH; ry++) {
+      data.copy(mosaicBuf, ((oy + ry) * mosaicW + ox) * 3, ry * info.width * 3, ry * info.width * 3 + copyW * 3);
+    }
+    done++;
+    if (done % 400 === 0 || done === coords.length) {
+      console.log(`[ortho-z17]   tiles ${done}/${coords.length}`);
+    }
+  });
+
+  const TILE_W = 4096;
+  const TILE_H = 5632;
+  const midLon = (MIN_LON + MAX_LON) * 0.5;
+
+  const writeHalf = async (lon0, lon1, outPath, label) => {
+    const outBuf = Buffer.alloc(TILE_W * TILE_H * 3);
+    const srcLeft = (lonToTileX(lon0, z) - xMin) * 256;
+    const srcSpanX = (lonToTileX(lon1, z) - xMin) * 256 - srcLeft;
+    const colSrcX = new Int32Array(TILE_W);
+    for (let ox = 0; ox < TILE_W; ox++) {
+      colSrcX[ox] = Math.max(0, Math.min(mosaicW - 1, Math.round(srcLeft + (ox / (TILE_W - 1)) * srcSpanX)));
+    }
+    for (let oy = 0; oy < TILE_H; oy++) {
+      const lat = MAX_LAT - (oy / (TILE_H - 1)) * (MAX_LAT - MIN_LAT);
+      const sy = Math.max(0, Math.min(mosaicH - 1, Math.round((latToTileY(lat, z) - yMin) * 256)));
+      const srcRow = sy * mosaicW;
+      const dstRow = oy * TILE_W;
+      for (let ox = 0; ox < TILE_W; ox++) {
+        const si = (srcRow + colSrcX[ox]) * 3;
+        const di = (dstRow + ox) * 3;
+        outBuf[di] = mosaicBuf[si];
+        outBuf[di + 1] = mosaicBuf[si + 1];
+        outBuf[di + 2] = mosaicBuf[si + 2];
+      }
+    }
+    await sharp(outBuf, { raw: { width: TILE_W, height: TILE_H, channels: 3 } })
+      .jpeg({ quality: 84, mozjpeg: true })
+      .toFile(outPath);
+    console.log(`[ortho-z17] Wrote ${label} (${(fs.statSync(outPath).size / 1024 / 1024).toFixed(2)} MB)`);
+  };
+
+  await writeHalf(MIN_LON, midLon, westPath, 'aerial_ortho_west.jpg');
+  await writeHalf(midLon, MAX_LON, eastPath, 'aerial_ortho_east.jpg');
+}
+
 async function buildAerialOrtho() {
   const outPath = path.join(OUT_DIR, 'aerial_ortho.jpg');
   const out2kPath = path.join(OUT_DIR, 'aerial_ortho_2k.jpg');
@@ -417,6 +514,7 @@ async function buildAerialOrtho() {
   if (fs.existsSync(outPath) && fs.statSync(outPath).size > 500000) {
     console.log(`[ortho] Reusing aerial_ortho.jpg (${(fs.statSync(outPath).size / 1024 / 1024).toFixed(2)} MB)`);
     await ensure2k();
+    await buildHdAerialOrthoZ17();
     return;
   }
   const z = 16;
@@ -586,6 +684,9 @@ function normalizeStoreName(n) {
 
 const LANDMARK_HEIGHT_OVERRIDES = [
   { key: '63스퀘어', height: 252 }, { key: '63빌딩', height: 252 },
+  { key: '파크원 타워1', height: 322 }, { key: 'NH금융타워', height: 256 },
+  { key: 'Three IFC', height: 283 }, { key: 'One IFC', height: 185 }, { key: 'Two IFC', height: 176 },
+  { key: 'Conrad Seoul', height: 199 }, { key: '전경련회관', height: 246 },
   { key: '래미안 첼리투스', height: 201 }, { key: '첼리투스', height: 195 },
   { key: '드래곤시티', height: 150 }, { key: '아모레퍼시픽', height: 110 },
   { key: '하이브', height: 85 }, { key: 'HYBE', height: 85 },
@@ -595,29 +696,69 @@ const LANDMARK_HEIGHT_OVERRIDES = [
 
 const BESPOKE_EXCLUSIONS = [{ lat: 37.5512, lon: 126.9882, radius: 42 }];
 
-function classifyBuildingStyle(props, reg, height) {
+function classifyBuildingStyle(props, reg, height, nameStr = '', gf = 1) {
   const usg = `${reg?.usg || ''} ${reg?.eusg || ''}`;
   const cls = String(props.class || '').toLowerCase();
   const sub = String(props.subtype || '').toLowerCase();
-  const nm = `${props['@name'] || ''} ${reg?.bn || ''}`;
+  const nm = `${nameStr} ${props['@name'] || ''} ${reg?.bn || ''}`;
 
-  if (usg.includes('업무시설') || usg.includes('숙박시설') || sub === 'commercial' || cls === 'office' || nm.includes('타워') || nm.includes('빌딩') || nm.includes('호텔')) {
+  // Style 7: Signature Landmark Curtain Walls (63 Square Golden Glass / Parc1 Crimson Steel!)
+  if (/63스퀘어|63빌딩/i.test(nm) && height >= 80) return 7;
+  if (/파크원|parc\s*1|nh금융타워/i.test(nm) && height >= 120) return 7;
+
+  if (usg.includes('업무시설') || usg.includes('숙박시설') || sub === 'commercial' || cls === 'office' || nm.includes('타워') || nm.includes('빌딩') || nm.includes('호텔') || /ifc|콘래드/i.test(nm)) {
     return height >= 36 ? 2 : 1; // 2=tall glass office, 1=commercial show-window
   }
-  if (usg.includes('근린생활') || usg.includes('판매시설') || cls === 'retail' || cls === 'commercial') {
+  if (usg.includes('근린생활') || usg.includes('판매시설') || cls === 'retail' || cls === 'commercial' || /더현대/i.test(nm)) {
     return 1; // neighborhood shop building (1F storefront show-window!)
   }
-  if (usg.includes('교육') || usg.includes('의료') || usg.includes('종교') || usg.includes('문화') || usg.includes('노유자') || sub === 'civic' || sub === 'education' || cls === 'school' || cls === 'church' || cls === 'hospital') {
+  if (usg.includes('교육') || usg.includes('의료') || usg.includes('종교') || usg.includes('문화') || usg.includes('노유자') || sub === 'civic' || sub === 'education' || cls === 'school' || cls === 'church' || cls === 'hospital' || /국회의사당|박물관|기념관/i.test(nm)) {
     return 4; // civic/campus/hospital/religious
   }
-  if (usg.includes('아파트') || cls === 'apartments' || nm.includes('아파트') || /^\d{3}동?$/.test(nm.trim()) || (usg.includes('공동주택') && height >= 22)) {
-    return 3; // apartment tower
+  const isApt =
+    usg.includes('아파트') ||
+    cls === 'apartments' ||
+    nm.includes('아파트') ||
+    /^\d{3}동?$/.test(nm.trim()) ||
+    /(래미안|자이|아크로|푸르지오|힐스테이트|아이파크|브라이튼|첼리투스|트럼프|리버하임|센트레빌|더샵|롯데캐슬|이편한|e편한|신동아|쌍용|한가람|시범)/.test(nm) ||
+    (usg.includes('공동주택') && height >= 20);
+  if (isApt) {
+    const isPremium =
+      /(래미안|자이|아크로|푸르지오|힐스테이트|아이파크|브라이튼|첼리투스|트럼프|리버하임|센트레빌|더샵|롯데캐슬|이편한|e편한)/i.test(nm) ||
+      gf >= 22 ||
+      (reg?.yr || 0) >= 2006;
+    return isPremium ? 6 : 3; // 6=premium two-tone Raemian/brand tower, 3=classic slab apt
   }
   if (usg.includes('단독주택') && (reg?.gf || 2) <= 2) {
     return 5; // low-rise detached Korean house
   }
   if (height >= 32) return 3;
   return 0; // brick villa / multi-family
+}
+
+function normalizeComplexName(rawName) {
+  let s = String(rawName || '').trim();
+  if (!s) return '';
+  if (/(래미안|자이|아크로|푸르지오|힐스테이트|아이파크|브라이튼|첼리투스|트럼프|리버하임|파크|팰리스|센트레빌|롯데캐슬|더샵|이편한|e편한|캐슬|타워|빌|시티|하이츠)/.test(s)) {
+    s = s.replace(/아파트$/, '');
+  }
+  return s.trim();
+}
+
+function normalizeDongSuffix(rawDong) {
+  const s = String(rawDong || '').trim().replace(/^제/, '');
+  if (!s) return '';
+  if (/^\d+$/.test(s)) return `${s}동`;
+  if (/^\d+동$/.test(s)) return s;
+  if (/^[A-Za-z]$/.test(s)) return `${s.toUpperCase()}동`;
+  if (/^[A-Za-z]동$/i.test(s)) return `${s[0].toUpperCase()}동`;
+  return '';
+}
+
+function parseMeters(v) {
+  if (v === null || v === undefined) return 0;
+  const m = String(v).match(/-?\d+(?:\.\d+)?/);
+  return m ? parseFloat(m[0]) : 0;
 }
 
 function classifyRoofType(reg, style, groundFloors, areaM2) {
@@ -630,7 +771,7 @@ function classifyRoofType(reg, style, groundFloors, areaM2) {
 // =========================================================================
 // 6. Buildings + Registry + Full Store Fusion!
 // =========================================================================
-async function buildBuildingsAndStores(dongjakRings, yongsanRings, sampleTerrain, semasStores, bldRegistry, overturePlaces) {
+async function buildBuildingsAndStores(dongjakRings, yongsanRings, yeouidoRings, osmBpJson, sampleTerrain, semasStores, bldRegistry, overturePlaces) {
   // Load cached Overture raw footprints
   const cacheBin = path.join(CACHE_DIR, 'overture_raw_features.json');
   let rawBuildings = [];
@@ -649,6 +790,10 @@ async function buildBuildingsAndStores(dongjakRings, yongsanRings, sampleTerrain
     return { ring: wr, bbox: ringBounds(wr) };
   });
   const ysWorld = yongsanRings.map((r) => {
+    const wr = r.map(([la, lo]) => toWorld(la, lo));
+    return { ring: wr, bbox: ringBounds(wr) };
+  });
+  const ydWorld = yeouidoRings.map((r) => {
     const wr = r.map(([la, lo]) => toWorld(la, lo));
     return { ring: wr, bbox: ringBounds(wr) };
   });
@@ -673,27 +818,202 @@ async function buildBuildingsAndStores(dongjakRings, yongsanRings, sampleTerrain
     return Math.sqrt(bestSq);
   };
 
-  // Deduplicate has_parts parents
-  const parentIdsWithParts = new Set();
-  const partCellSet = new Set();
+  // Extract OSM residential apartment complexes & exact OSM building:part / named buildings!
+  const complexes = [];
+  const osmBuildingParts = [];
+  const osmRichBuildings = [];
+  const osmExactGrid = new Map();
+  const OSM_CELL = 25;
+
+  const indexOsmExact = (wRing, id) => {
+    const bb = ringBounds(wRing);
+    const gx0 = Math.floor(bb[0] / OSM_CELL), gx1 = Math.floor(bb[2] / OSM_CELL);
+    const gz0 = Math.floor(bb[1] / OSM_CELL), gz1 = Math.floor(bb[3] / OSM_CELL);
+    const item = { ring: wRing, bbox: bb, id };
+    for (let gz = gz0; gz <= gz1; gz++) {
+      for (let gx = gx0; gx <= gx1; gx++) {
+        const k = `${gx}_${gz}`;
+        let arr = osmExactGrid.get(k);
+        if (!arr) { arr = []; osmExactGrid.set(k, arr); }
+        arr.push(item);
+      }
+    }
+  };
+
+  for (const el of osmBpJson?.elements || []) {
+    const t = el.tags || {};
+    const nm = (t['name:ko'] || t.name || '').trim();
+    if (t.landuse === 'residential' && nm) {
+      let rings = [];
+      if (el.type === 'way' && Array.isArray(el.geometry) && el.geometry.length >= 4) {
+        rings = [el.geometry.map((p) => toWorld(p.lat, p.lon))];
+      } else if (el.type === 'relation' && Array.isArray(el.members)) {
+        const segs = el.members
+          .filter((m) => m.type === 'way' && m.role !== 'inner' && Array.isArray(m.geometry))
+          .map((m) => m.geometry.map((p) => [p.lat, p.lon]));
+        rings = stitchSegmentsToRings(segs).map((r) => r.map(([la, lo]) => toWorld(la, lo)));
+      }
+      for (const wr of rings) {
+        if (wr.length < 4) continue;
+        const area = Math.abs(ringAreaSigned(wr));
+        if (area < 900) continue;
+        complexes.push({
+          rawName: nm,
+          cleanName: normalizeComplexName(nm),
+          ring: wr,
+          bbox: ringBounds(wr),
+          area,
+          bIds: [],
+          parcelKey: null,
+          road: '',
+          roadNo: '',
+          dong: '',
+          lot: '',
+          sgg: '',
+        });
+      }
+      continue;
+    }
+
+    if (el.type === 'way' && Array.isArray(el.geometry) && el.geometry.length >= 4) {
+      const geoLonLat = el.geometry.map((p) => [p.lon, p.lat]);
+      const wRing = el.geometry.map((p) => toWorld(p.lat, p.lon));
+      const h = parseMeters(t.height);
+      const minH = parseMeters(t.min_height || t['building:min_height']) || parseMeters(t['building:min_level']) * 3.3;
+      const lv = parseMeters(t['building:levels']);
+      const featObj = {
+        id: `osm_${el.id}`,
+        ring: geoLonLat,
+        wRing,
+        props: {
+          '@name': nm || null,
+          height: h > 0 ? h : null,
+          min_height: minH > 0 ? minH : null,
+          num_floors: lv > 0 ? Math.round(lv) : null,
+          class: t.building === 'apartments' ? 'apartments' : t.building === 'office' ? 'office' : t.building === 'commercial' ? 'commercial' : t.building || null,
+          subtype: t.building === 'apartments' ? 'residential' : t.building === 'office' ? 'commercial' : null,
+          src: 'OpenStreetMap',
+        },
+      };
+      if (t['building:part'] && t['building:part'] !== 'no') {
+        osmBuildingParts.push({ ...featObj, isPart: true, isOsmFresh: true });
+        indexOsmExact(wRing, featObj.id);
+      } else if (t.building) {
+        osmRichBuildings.push({ ...featObj, isPart: false, isOsmFresh: true });
+        indexOsmExact(wRing, featObj.id);
+      }
+    }
+  }
+  complexes.sort((a, b) => a.area - b.area); // smallest/most specific complex wins on overlap
+  console.log(`[osm-v3] Complexes=${complexes.length}, building:part=${osmBuildingParts.length}, richBuildings=${osmRichBuildings.length}`);
+
+  // Also index Overture OSM footprints so zenodo ML boxes overlapping real OSM buildings are dropped!
+  for (const b of rawBuildings) {
+    if (b.props.src === 'OpenStreetMap') {
+      const wRing = b.ring.map(([lon, lat]) => toWorld(lat, lon));
+      indexOsmExact(wRing, b.id);
+    }
+  }
+  const overlapsRealOsm = (cx, cz) => {
+    const gx = Math.floor(cx / OSM_CELL), gz = Math.floor(cz / OSM_CELL);
+    for (let dz = -1; dz <= 1; dz++) {
+      for (let dx = -1; dx <= 1; dx++) {
+        const arr = osmExactGrid.get(`${gx + dx}_${gz + dz}`);
+        if (!arr) continue;
+        for (const it of arr) {
+          if (cx >= it.bbox[0] && cx <= it.bbox[2] && cz >= it.bbox[1] && cz <= it.bbox[3] && pointInRing(cx, cz, it.ring)) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  };
+
+  // Build spatial grid of all fresh + Overture building:parts to cleanly suppress redundant podium parents
+  const mergedParts = [...osmBuildingParts];
+  const partCellSet = new Map();
+  const seenPartKey = new Set();
+  for (const mp of osmBuildingParts) {
+    const [clon, clat] = ringCentroid(mp.ring);
+    const [cx, cz] = toWorld(clat, clon);
+    seenPartKey.add(`${Math.round(cx / 3)}_${Math.round(cz / 3)}_${Math.round(mp.props.height || 0)}`);
+    const pk = `${Math.floor(cx / 40)}_${Math.floor(cz / 40)}`;
+    let pa = partCellSet.get(pk);
+    if (!pa) { pa = []; partCellSet.set(pk, pa); }
+    pa.push({ cx, cz, h: mp.props.height || (mp.props.num_floors ? mp.props.num_floors * 3.3 : 12) });
+  }
   for (const pt of rawParts) {
-    if (pt.parentId) parentIdsWithParts.add(pt.parentId);
     const [clon, clat] = ringCentroid(pt.ring);
     const [cx, cz] = toWorld(clat, clon);
-    partCellSet.add(`${Math.floor(cx / 40)}_${Math.floor(cz / 40)}`);
+    const ph = pt.props.height || (pt.props.num_floors ? pt.props.num_floors * 3.3 : 12);
+    const dk = `${Math.round(cx / 3)}_${Math.round(cz / 3)}_${Math.round(ph)}`;
+    if (seenPartKey.has(dk)) continue;
+    mergedParts.push({ ...pt, isPart: true });
+    const pk = `${Math.floor(cx / 40)}_${Math.floor(cz / 40)}`;
+    let pa = partCellSet.get(pk);
+    if (!pa) { pa = []; partCellSet.set(pk, pa); }
+    pa.push({ cx, cz, h: ph });
   }
 
-  const allCandidates = [];
-  for (const pt of rawParts) allCandidates.push({ ...pt, isPart: true });
+  const allCandidates = [...mergedParts];
+  const seenOsmBld = new Set();
+  for (const ob of osmRichBuildings) {
+    const [clon, clat] = ringCentroid(ob.ring);
+    const [cx, cz] = toWorld(clat, clon);
+    seenOsmBld.add(`${Math.round(cx / 4)}_${Math.round(cz / 4)}`);
+    allCandidates.push(ob);
+  }
+
+  let zenodoDropped = 0;
+  let parentSuppressed = 0;
+  const parentIdsWithParts = new Set();
+  for (const pt of rawParts) if (pt.parentId) parentIdsWithParts.add(pt.parentId);
+
   for (const b of rawBuildings) {
+    const [clon, clat] = ringCentroid(b.ring);
+    const [cx, cz] = toWorld(clat, clon);
+
+    // Drop duplicate Overture copy if fresh OSM building already present at same centroid
+    if (b.props.src === 'OpenStreetMap' && seenOsmBld.has(`${Math.round(cx / 4)}_${Math.round(cz / 4)}`)) {
+      continue;
+    }
+    // Drop coarse ML zenodo bounding box if it overlaps ANY real OpenStreetMap building!
+    if (b.props.src && b.props.src.includes('zenodo') && overlapsRealOsm(cx, cz)) {
+      zenodoDropped++;
+      continue;
+    }
     if (b.props.has_parts) {
-      if (parentIdsWithParts.has(b.id.split('#')[0])) continue;
-      const [clon, clat] = ringCentroid(b.ring);
-      const [cx, cz] = toWorld(clat, clon);
-      if (partCellSet.has(`${Math.floor(cx / 40)}_${Math.floor(cz / 40)}`)) continue;
+      if (parentIdsWithParts.has(b.id.split('#')[0])) {
+        parentSuppressed++;
+        continue;
+      }
+      const wRing = b.ring.map(([lon, lat]) => toWorld(lat, lon));
+      const bb = ringBounds(wRing);
+      const gx0 = Math.floor(bb[0] / 40), gx1 = Math.floor(bb[2] / 40);
+      const gz0 = Math.floor(bb[1] / 40), gz1 = Math.floor(bb[3] / 40);
+      let insideParts = 0, maxPartH = 0;
+      for (let gz = gz0; gz <= gz1; gz++) {
+        for (let gx = gx0; gx <= gx1; gx++) {
+          const pa = partCellSet.get(`${gx}_${gz}`);
+          if (!pa) continue;
+          for (const pp of pa) {
+            if (pp.cx >= bb[0] && pp.cx <= bb[2] && pp.cz >= bb[1] && pp.cz <= bb[3] && pointInRing(pp.cx, pp.cz, wRing)) {
+              insideParts++;
+              if (pp.h > maxPartH) maxPartH = pp.h;
+            }
+          }
+        }
+      }
+      const parentH = b.props.height || (b.props.num_floors ? b.props.num_floors * 3.3 : 0);
+      if (insideParts >= 2 && (parentH <= 0 || maxPartH >= parentH * 0.8)) {
+        parentSuppressed++;
+        continue;
+      }
     }
     allCandidates.push({ ...b, isPart: false });
   }
+  console.log(`[dedup] zenodoDropped=${zenodoDropped}, parentSuppressed=${parentSuppressed}, totalCandidates=${allCandidates.length}`);
 
   const exclWorld = BESPOKE_EXCLUSIONS.map((e) => {
     const [ex, ez] = toWorld(e.lat, e.lon);
@@ -728,14 +1048,18 @@ async function buildBuildingsAndStores(dongjakRings, yongsanRings, sampleTerrain
     let districtCode = 0;
     if (inDistrict(cx, cz, djWorld)) districtCode = 1;
     else if (inDistrict(cx, cz, ysWorld)) districtCode = 2;
+    else if (inDistrict(cx, cz, ydWorld)) districtCode = 3;
 
     const p = feat.props;
     const nm = p['@name'] ? String(p['@name']).trim() : '';
     const seed = hashStr(feat.id);
+    const osmHeight = p.height && p.height >= 2.5 && p.height <= 380 ? Number(p.height) : 0;
+    const osmFloors = p.num_floors && p.num_floors >= 1 && p.num_floors <= 95 ? Number(p.num_floors) : 0;
+    const minH = p.min_height && p.min_height > 0 && p.min_height < 320 ? Number(p.min_height) : 0;
 
     let estH = 10.5 + seed * 5.0;
-    if (p.height && p.height >= 2.5 && p.height <= 320) estH = p.height;
-    else if (p.num_floors && p.num_floors >= 1 && p.num_floors <= 85) estH = p.num_floors * 3.1;
+    if (osmHeight > 0) estH = osmHeight;
+    else if (osmFloors > 0) estH = osmFloors * 3.15;
     else if (areaM2 < 75) estH = 6.2 + seed * 3.4;
     else if (areaM2 < 240) estH = 10.2 + seed * 5.5;
     else if (areaM2 < 700) estH = 14.5 + seed * 11.0;
@@ -743,7 +1067,11 @@ async function buildBuildingsAndStores(dongjakRings, yongsanRings, sampleTerrain
 
     let keep = districtCode !== 0 || feat.isPart;
     if (!keep) {
-      if (minDistToPolygonList(cx, cz, djWorld) < 380 || minDistToPolygonList(cx, cz, ysWorld) < 380) keep = true;
+      if (
+        minDistToPolygonList(cx, cz, djWorld) < 420 ||
+        minDistToPolygonList(cx, cz, ysWorld) < 420 ||
+        minDistToPolygonList(cx, cz, ydWorld) < 520
+      ) keep = true;
       else if (estH >= 16 || areaM2 >= 200 || nm.length > 0) keep = true;
     }
     if (!keep) continue;
@@ -783,6 +1111,13 @@ async function buildBuildingsAndStores(dongjakRings, yongsanRings, sampleTerrain
       props: p,
       seed,
       districtCode,
+      isPart: Boolean(feat.isPart),
+      osmHeight,
+      osmFloors,
+      minH,
+      complexIdx: -1,
+      complexName: '',
+      dongSuffix: '',
       reg: null,
       storeCount: 0,
       name: nm,
@@ -792,7 +1127,7 @@ async function buildBuildingsAndStores(dongjakRings, yongsanRings, sampleTerrain
       lot: '',
       usage: '',
       struct: '',
-      gf: Math.max(1, Math.round(estH / 3.2)),
+      gf: osmFloors > 0 ? osmFloors : Math.max(1, Math.round(estH / 3.2)),
       uf: 0,
       yr: 0,
       finalH: estH,
@@ -897,11 +1232,123 @@ async function buildBuildingsAndStores(dongjakRings, yongsanRings, sampleTerrain
   }
   console.log(`[geocode] Built ${roadAddrMap.size} exact road-address coords across ${roadSeriesMap.size} streets.`);
 
-  // Step B: Match Seoul Building Registry (47,155 rows!) via exact road -> exact lot -> road interpolation!
+  // Step B: Spatial-join residential complexes + parcel-grouped multi-dong OA-22424 registry matching!
+  for (let bi = 0; bi < blds.length; bi++) {
+    const b = blds[bi];
+    for (let ci = 0; ci < complexes.length; ci++) {
+      const cpx = complexes[ci];
+      if (
+        b.cx >= cpx.bbox[0] && b.cx <= cpx.bbox[2] &&
+        b.cz >= cpx.bbox[1] && b.cz <= cpx.bbox[3] &&
+        pointInRing(b.cx, b.cz, cpx.ring)
+      ) {
+        b.complexIdx = ci;
+        b.complexName = cpx.cleanName;
+        cpx.bIds.push(bi);
+        const ds = normalizeDongSuffix(b.name);
+        if (ds) b.dongSuffix = ds;
+        break;
+      }
+    }
+  }
+
+  // Group all 74,536 OA-22424 rows by road key AND lot key (above-ground gf > 0 only!)
+  const regByRoad = new Map();
+  const regByLot = new Map();
+  for (const reg of bldRegistry) {
+    if (!reg.sgg || (reg.gf || 0) <= 0) continue;
+    if (reg.rd && reg.rno) {
+      const rk = `${reg.sgg}|${reg.rd}|${reg.rno}`;
+      let arr = regByRoad.get(rk);
+      if (!arr) { arr = []; regByRoad.set(rk, arr); }
+      arr.push(reg);
+    }
+    if (reg.dong && reg.lno) {
+      const lk = `${reg.sgg}|${reg.dong}|${reg.lno}`;
+      let arr = regByLot.get(lk);
+      if (!arr) { arr = []; regByLot.set(lk, arr); }
+      arr.push(reg);
+    }
+  }
+
+  // Propagate known parcel address into each complex from SEMAS stores or exact matching rows
+  for (const m of storeMatches) {
+    if (m.bi < 0) continue;
+    const b = blds[m.bi];
+    if (b.complexIdx < 0) continue;
+    const cpx = complexes[b.complexIdx];
+    if (!cpx.road && m.s.rd) {
+      const rk = parseRoadKeyFromAddr(m.s.rd);
+      if (rk) { cpx.sgg = rk.sgg; cpx.road = rk.rd; cpx.roadNo = rk.rno; }
+    }
+    if (!cpx.lot && m.s.dong && m.s.lot) {
+      const lm = m.s.lot.match(/(\d+(?:-\d+)?)$/);
+      if (lm) { cpx.sgg = cpx.sgg || m.s.sgg; cpx.dong = m.s.dong; cpx.lot = lm[1]; }
+    }
+  }
+  // Explicit parcel anchor for Bon-dong Raemian Twin Park (verified from OA-22424 CSV)
+  for (const cpx of complexes) {
+    if (cpx.rawName.includes('래미안트윈파크')) {
+      cpx.sgg = '동작구';
+      cpx.road = '노량진로23가길';
+      cpx.roadNo = '23';
+      cpx.dong = '본동';
+      cpx.lot = '494';
+    }
+  }
+
+  const pickBestRow = (rows, b) => {
+    if (!rows || rows.length === 0) return null;
+    // 1) Exact dong number match (e.g. "101동" === "101동")
+    if (b.dongSuffix) {
+      const exact = rows.find((r) => normalizeDongSuffix(r.dn) === b.dongSuffix);
+      if (exact) return exact;
+    }
+    // 2) For low-rise shop building inside apartment complex, match "상가" row
+    if (b.finalH <= 18 && b.props.class !== 'apartments') {
+      const shop = rows.find((r) => /상가|근린/.test(`${r.dn} ${r.usg}`));
+      if (shop) return shop;
+    }
+    // 3) Avoid letting ancillary 1-4F shop/daycare overwrite a tall apartment tower!
+    const valid = rows.filter((r) => {
+      const rh = r.hg > 0 ? r.hg : r.gf * 3.05;
+      if (b.osmHeight >= 18 && rh < b.osmHeight * 0.5) return false;
+      if (b.osmFloors >= 6 && r.gf < b.osmFloors * 0.5) return false;
+      if (b.osmHeight >= 15 && rh > b.osmHeight * 1.55) return false;
+      if (b.osmFloors >= 5 && r.gf > b.osmFloors * 1.55) return false;
+      return true;
+    });
+    if (valid.length === 0) return null;
+    valid.sort((a, b2) => (b2.main - a.main) || (b2.gf - a.gf));
+    return valid[0];
+  };
+
   let exactRegMatched = 0;
   let interpRegMatched = 0;
+
+  // Match buildings inside complexes using parcel-grouped dong matching first
+  for (const cpx of complexes) {
+    const lotRows = cpx.sgg && cpx.dong && cpx.lot ? regByLot.get(`${cpx.sgg}|${cpx.dong}|${cpx.lot}`) : null;
+    const rdRows = cpx.sgg && cpx.road && cpx.roadNo ? regByRoad.get(`${cpx.sgg}|${cpx.road}|${cpx.roadNo}`) : null;
+    const pool = [...(lotRows || []), ...(rdRows || [])];
+    for (const bi of cpx.bIds) {
+      const b = blds[bi];
+      if (!b.road && cpx.road) { b.road = cpx.road; b.roadNo = cpx.roadNo; }
+      if (!b.dong && cpx.dong) { b.dong = cpx.dong; }
+      if (!b.lot && cpx.lot) { b.lot = cpx.lot; }
+      if (pool.length > 0) {
+        const hit = pickBestRow(pool, b);
+        if (hit) {
+          b.reg = { ...hit, _exact: true };
+          exactRegMatched++;
+        }
+      }
+    }
+  }
+
+  // Remaining buildings: geocode OA-22424 rows via exact road -> exact lot -> road interpolation
   for (const reg of bldRegistry) {
-    if (!reg.sgg) continue;
+    if (!reg.sgg || (reg.gf || 0) <= 0) continue;
     let rx = null, rz = null, isExact = false;
     if (reg.rd && reg.rno) {
       const hit = roadAddrMap.get(`${reg.sgg}|${reg.rd}|${reg.rno}`);
@@ -922,13 +1369,13 @@ async function buildBuildingsAndStores(dongjakRings, yongsanRings, sampleTerrain
           else hi = mid;
         }
         if (lo > 0 && lo < sList.length) {
-          const a = sList[lo - 1], b = sList[lo];
-          const gap = b[0] - a[0];
-          const distM = Math.hypot(b[1] - a[1], b[2] - a[2]);
+          const a = sList[lo - 1], b2 = sList[lo];
+          const gap = b2[0] - a[0];
+          const distM = Math.hypot(b2[1] - a[1], b2[2] - a[2]);
           if (gap > 0 && gap <= 18 && distM < 220) {
             const t = (targetNum - a[0]) / gap;
-            rx = a[1] + (b[1] - a[1]) * t;
-            rz = a[2] + (b[2] - a[2]) * t;
+            rx = a[1] + (b2[1] - a[1]) * t;
+            rz = a[2] + (b2[2] - a[2]) * t;
           }
         }
       }
@@ -937,7 +1384,15 @@ async function buildBuildingsAndStores(dongjakRings, yongsanRings, sampleTerrain
     const bi = findBuildingAt(rx, rz, isExact ? 22 : 14);
     if (bi < 0) continue;
     const b = blds[bi];
-    // Prefer 주건축물 and exact address match, or higher floor count when multiple strata records share address
+    if (b.complexIdx >= 0 && b.reg) continue; // preserve exact complex dong match!
+
+    // Height Protection Invariant: never overwrite tall OSM building with tiny shop/ancillary row!
+    const rh = reg.hg > 0 ? reg.hg : reg.gf * 3.05;
+    if (b.osmHeight >= 18 && rh < b.osmHeight * 0.5) continue;
+    if (b.osmFloors >= 6 && reg.gf < b.osmFloors * 0.5) continue;
+    if (b.osmHeight >= 15 && rh > b.osmHeight * 1.55) continue;
+    if (b.osmFloors >= 5 && reg.gf > b.osmFloors * 1.55) continue;
+
     const better =
       !b.reg ||
       (isExact && !b.reg._exact) ||
@@ -950,7 +1405,7 @@ async function buildBuildingsAndStores(dongjakRings, yongsanRings, sampleTerrain
     }
   }
   const uniqueRegBuildings = blds.filter((b) => b.reg !== null).length;
-  console.log(`[registry] Matched ${uniqueRegBuildings} unique 3D buildings to Seoul OA-22424 (exactHits=${exactRegMatched}, interpHits=${interpRegMatched})`);
+  console.log(`[registry] Matched ${uniqueRegBuildings} unique 3D buildings to Seoul OA-22424 (3 districts, exactHits=${exactRegMatched}, interpHits=${interpRegMatched})`);
 
   // Step C: Merge SEMAS stores (ALL Dongjak + Yongsan + high-value buffer) + Overture Korean places (deduped!)
   const keepStores = [];
@@ -977,10 +1432,14 @@ async function buildBuildingsAndStores(dongjakRings, yongsanRings, sampleTerrain
     arr.push([normName, sx, sz]);
   };
 
-  // Priority 1: Official SEMAS stores inside Dongjak-gu & Yongsan-gu (100% ALL ~30,432 stores!) + buffer near Han River/border
+  // Priority 1: Official SEMAS stores inside 동작구, 용산구 & 여의도!
   for (const m of storeMatches) {
     const s = m.s;
-    const isCore = s.sgg === '동작구' || s.sgg === '용산구' || (m.bi >= 0 && blds[m.bi].districtCode !== 0);
+    const isCore =
+      s.sgg === '동작구' ||
+      s.sgg === '용산구' ||
+      s.dong === '여의도동' ||
+      (m.bi >= 0 && blds[m.bi].districtCode !== 0);
     // For outer districts (Yeouido/SeoulStn/Banpo/Gwanak), include well-known brands/major shops to stay compact
     const isOuterKeep =
       !isCore &&
@@ -1028,8 +1487,10 @@ async function buildBuildingsAndStores(dongjakRings, yongsanRings, sampleTerrain
   for (const op of overturePlaces) {
     const [sx, sz] = toWorld(op.la, op.lo);
     const bi = findBuildingAt(sx, sz, 20);
-    const isCore = inDistrict(sx, sz, djWorld) || inDistrict(sx, sz, ysWorld);
-    if (!isCore) continue;
+    const inDj = inDistrict(sx, sz, djWorld);
+    const inYs = inDistrict(sx, sz, ysWorld);
+    const inYd = inDistrict(sx, sz, ydWorld);
+    if (!inDj && !inYs && !inYd) continue;
     const norm = normalizeStoreName(op.n);
     if (!norm || isDuplicateStore(norm, sx, sz)) continue;
     registerDedup(norm, sx, sz);
@@ -1041,7 +1502,7 @@ async function buildBuildingsAndStores(dongjakRings, yongsanRings, sampleTerrain
       sx, sz,
       fl: op.fl || 0,
       bi,
-      sgg: inDistrict(sx, sz, djWorld) ? '동작구' : '용산구',
+      sgg: inDj ? '동작구' : inYs ? '용산구' : '여의도',
       dong: '',
       rd: '',
       la: op.la,
@@ -1052,10 +1513,22 @@ async function buildBuildingsAndStores(dongjakRings, yongsanRings, sampleTerrain
   }
   console.log(`[stores] Final deduped store count: ${keepStores.length} (Overture unique added=${overtureAdded})`);
 
-  // Step D: Recompute final building heights, styles, roofs, and registry fields
+  // Step D: Recompute final building names (with apartment complex!), heights, styles, roofs, and registry fields
   for (const b of blds) {
     const reg = b.reg;
-    const nm = (reg?.bn ? (reg.dn ? `${reg.bn} ${reg.dn}` : reg.bn) : '') || b.name || (reg?.dn || '');
+    let nm = (reg?.bn ? (reg.dn ? `${reg.bn} ${reg.dn}` : reg.bn) : '') || b.name || (reg?.dn || '');
+    if (b.complexName) {
+      const ds = b.dongSuffix || normalizeDongSuffix(nm) || normalizeDongSuffix(reg?.dn);
+      if (ds) {
+        nm = `${b.complexName} ${ds}`;
+      } else if (!nm || /^\d+동?$/.test(nm.trim())) {
+        if ((reg?.gf || b.gf || 0) <= 4 && !/apartments/i.test(String(b.props.class || ''))) {
+          nm = `${b.complexName} 상가`;
+        } else {
+          nm = b.complexName;
+        }
+      }
+    }
     b.name = nm.trim();
     if (reg) {
       if (reg.rd) b.road = reg.rd;
@@ -1064,28 +1537,37 @@ async function buildBuildingsAndStores(dongjakRings, yongsanRings, sampleTerrain
       if (reg.lno) b.lot = reg.lno;
       if (reg.usg) b.usage = reg.usg;
       if (reg.str) b.struct = reg.str;
-      if (reg.gf > 0) b.gf = Math.min(85, reg.gf);
+      if (reg.gf > 0 && !(b.osmFloors >= 6 && reg.gf < b.osmFloors * 0.5)) {
+        b.gf = Math.min(95, reg.gf);
+      }
       if (reg.uf > 0) b.uf = Math.min(12, reg.uf);
       if (reg.yr >= 1900) b.yr = reg.yr;
     }
 
-    // Height precedence: landmark override -> registry HG -> registry floors * floorH -> Overture height/floors -> fallback
+    // Height precedence: landmark override -> OSM explicit building:part height -> registry HG (if safe) -> registry floors -> Overture -> fallback
     let h = null;
     for (const ov of LANDMARK_HEIGHT_OVERRIDES) {
       if (b.name && b.name.includes(ov.key)) { h = ov.height; break; }
     }
-    if (h === null && reg?.hg && reg.hg >= 3 && reg.hg <= 320) {
+    if (h === null && b.isPart && b.osmHeight > 0) {
+      h = b.osmHeight;
+    } else if (h === null && reg?.hg && reg.hg >= 3 && reg.hg <= 380 && !(b.osmHeight >= 18 && reg.hg < b.osmHeight * 0.5)) {
       h = reg.hg;
-    } else if (h === null && reg?.gf && reg.gf >= 1 && reg.gf <= 85) {
+    } else if (h === null && b.osmHeight > 0) {
+      h = b.osmHeight;
+    } else if (h === null && reg?.gf && reg.gf >= 1 && reg.gf <= 95 && !(b.osmFloors >= 6 && reg.gf < b.osmFloors * 0.5)) {
       const floorH = /근린|업무|판매|숙박/.test(b.usage) ? 3.65 : 3.05;
       h = reg.gf * floorH;
-    } else if (h === null) {
+    } else {
       h = b.finalH;
     }
-    b.finalH = Math.max(3.2, Math.min(320, h));
+    b.finalH = Math.max(3.2, Math.min(380, h));
 
-    // If building has shops in SEMAS, ensure it gets commercial 1F show-window style if low/mid-rise!
-    let st = classifyBuildingStyle(b.props, reg, b.finalH);
+    // Seed override for iconic landmarks (63 Square gold glass < 0.5, Parc1 crimson columns >= 0.5!)
+    if (/63스퀘어|63빌딩/i.test(b.name)) b.seed = 0.15;
+    else if (/파크원|parc\s*1|nh금융타워/i.test(b.name)) b.seed = 0.85;
+
+    let st = classifyBuildingStyle(b.props, reg, b.finalH, b.name, b.gf);
     if (b.storeCount > 0 && (st === 0 || st === 5) && b.finalH < 36) st = 1;
     b.styleType = st;
     b.roofType = classifyRoofType(reg, st, b.gf, b.areaM2);
@@ -1192,8 +1674,8 @@ async function buildBuildingsAndStores(dongjakRings, yongsanRings, sampleTerrain
   let off = headerSize;
   for (let i = 0; i < bCount; i++) {
     const b = blds[i];
-    const baseY = b.minTY - 1.8;
-    const topY = b.centTY + b.finalH;
+    const baseY = b.minH > 0 ? b.centTY + b.minH : b.minTY - 1.8;
+    const topY = Math.max(baseY + 2.5, b.centTY + b.finalH);
     buf.writeFloatLE(baseY, off);
     buf.writeFloatLE(topY, off + 4);
     buf.writeUInt16LE(b.vCount, off + 8);
@@ -1261,17 +1743,34 @@ async function buildBuildingsAndStores(dongjakRings, yongsanRings, sampleTerrain
   fs.writeFileSync(path.join(OUT_DIR, 'stores_and_meta.json'), smStr);
   console.log(`[stores] Wrote stores_and_meta.json: ${(smStr.length / 1024 / 1024).toFixed(2)} MB raw (${keepStores.length} stores, ${uniqueRegBuildings} registry-matched buildings)`);
 
-  // Return named buildings & searchable store records
+  // Return named buildings (+ 1 summary search item per apartment complex!) & searchable store records
   const namedBuildings = blds
     .filter((b) => b.name && b.name.length >= 2 && /[가-힣A-Za-z]/.test(b.name) && !/^\d+동?$/.test(b.name))
     .map((b) => ({
       name: b.name,
-      kind: b.styleType === 3 ? '아파트' : b.styleType === 4 ? '공공·학교' : b.styleType === 2 ? '타워·빌딩' : '건물',
-      district: b.districtCode === 1 ? '동작구' : b.districtCode === 2 ? '용산구' : '인접구',
+      kind: (b.styleType === 3 || b.styleType === 6) ? '아파트' : b.styleType === 4 ? '공공·학교' : (b.styleType === 2 || b.styleType === 7) ? '타워·빌딩' : '건물',
+      district: b.districtCode === 1 ? '동작구' : b.districtCode === 2 ? '용산구' : b.districtCode === 3 ? '여의도' : '인접구',
       lat: +b.clat.toFixed(5),
       lon: +b.clon.toFixed(5),
       height: Math.round(b.finalH),
     }));
+  for (const cpx of complexes) {
+    if (cpx.bIds.length === 0) continue;
+    let sx = 0, sz = 0;
+    for (const bi of cpx.bIds) { sx += blds[bi].cx; sz += blds[bi].cz; }
+    sx /= cpx.bIds.length; sz /= cpx.bIds.length;
+    const clat = ORIGIN_LAT - sz / METERS_PER_DEG_LAT;
+    const clon = ORIGIN_LON + sx / METERS_PER_DEG_LON;
+    const d0 = blds[cpx.bIds[0]].districtCode;
+    namedBuildings.unshift({
+      name: cpx.cleanName,
+      kind: '아파트단지',
+      district: d0 === 1 ? '동작구' : d0 === 2 ? '용산구' : d0 === 3 ? '여의도' : '인접구',
+      lat: +clat.toFixed(5),
+      lon: +clon.toFixed(5),
+      height: Math.max(...cpx.bIds.map((bi) => Math.round(blds[bi].finalH))),
+    });
+  }
 
   return {
     buildingCount: bCount,
@@ -1347,6 +1846,22 @@ function buildBridgeDecks(sampleTerrain) {
       id: 'hangang_rail', name: '한강철교 (A·B·C·D선)', style: 'rail_truss', deckType: 'rail', halfWidth: 12.5,
       anchors: [[37.51620, 126.94985, 18.8], [37.51855, 126.95118, 19.6], [37.52105, 126.95258, 19.6], [37.52365, 126.95405, 19.6], [37.52610, 126.95542, 18.8]],
     },
+    {
+      id: 'mapo', name: '마포대교', style: 'girder', deckType: 'bridge', halfWidth: 17.5,
+      anchors: [[37.52930, 126.92975, 18.8], [37.53150, 126.93310, 20.8], [37.53420, 126.93730, 21.4], [37.53640, 126.94090, 20.6], [37.53760, 126.94280, 18.5]],
+    },
+    {
+      id: 'seogang', name: '서강대교', style: 'arch_seogang', deckType: 'bridge', halfWidth: 15.5,
+      anchors: [[37.53245, 126.92190, 18.5], [37.53560, 126.92405, 21.0], [37.53960, 126.92670, 22.0], [37.54350, 126.92920, 21.0], [37.54665, 126.93125, 18.2]],
+    },
+    {
+      id: 'seoulgyo', name: '서울교 (여의도↔영등포)', style: 'girder', deckType: 'bridge', halfWidth: 15.0,
+      anchors: [[37.51989, 126.91493, 15.2], [37.52075, 126.91616, 15.8], [37.52161, 126.91739, 15.2]],
+    },
+    {
+      id: 'yeoui2', name: '여의2교 (여의도↔영등포)', style: 'girder', deckType: 'bridge', halfWidth: 13.5,
+      anchors: [[37.52556, 126.91101, 14.8], [37.52626, 126.91220, 15.5], [37.52696, 126.91340, 14.8]],
+    },
   ];
   return bridges.map((br) => {
     const pts = br.anchors.map(([lat, lon, fixedY]) => {
@@ -1415,13 +1930,23 @@ function buildRecommendedCourses(sampleTerrain, bridges) {
       ],
     },
     {
-      id: 'sky_tour', name: '창공 파노라마 비행 투어', badge: '비행', mode: 'flight',
-      desc: '보라매공원 → 상도·흑석 상공 → 한강 5대 교량 슬라럼 → 용산 → 남산 선회', color: '#a855f7',
+      id: 'twinpark_yeouido_yongsan', name: '래미안트윈파크→여의도→용산', badge: '신규', mode: 'bicycle',
+      desc: '본동 래미안트윈파크 → 한강남단 자전거길 → 63스퀘어 → 여의도한강공원·더현대 → 원효대교 → 용산역', color: '#34d399',
       waypoints: [
-        [37.4935, 126.9195, 145], [37.5015, 126.9395, 165], [37.5072, 126.9560, 150],
-        [37.5142, 126.9435, 130], [37.5192, 126.9545, 95], [37.5162, 126.9675, 120],
-        [37.5125, 126.9815, 110], [37.5158, 126.9950, 105], [37.5268, 126.9805, 175],
-        [37.5295, 126.9665, 225], [37.5425, 126.9840, 290], [37.5512, 126.9882, 345],
+        [37.51335, 126.95185, 'terrain'], [37.51420, 126.94820, 'terrain'], [37.51680, 126.94420, 'terrain'],
+        [37.51940, 126.94120, 'terrain'], [37.52380, 126.93720, 'terrain'], [37.52690, 126.93340, 'terrain'],
+        [37.52630, 126.92960, 'terrain'], [37.52760, 126.93480, 'terrain'], [37.52295, 126.94375, 'wonhyo'],
+        [37.52690, 126.94605, 'wonhyo'], [37.53130, 126.94872, 'wonhyo'], [37.52990, 126.96480, 'terrain'],
+      ],
+    },
+    {
+      id: 'sky_tour', name: '창공 파노라마 비행 투어', badge: '비행', mode: 'flight',
+      desc: '래미안트윈파크 상공 → 여의도 파크원·IFC·국회 → 서강·마포·원효 → 한강대교 → 남산 선회', color: '#a855f7',
+      waypoints: [
+        [37.5125, 126.9535, 115], [37.5195, 126.9420, 165], [37.5255, 126.9265, 225],
+        [37.5318, 126.9142, 160], [37.5390, 126.9265, 130], [37.5342, 126.9373, 125],
+        [37.5245, 126.9450, 125], [37.5175, 126.9580, 110], [37.5125, 126.9815, 110],
+        [37.5295, 126.9665, 210], [37.5425, 126.9840, 290], [37.5512, 126.9882, 345],
       ],
     },
   ];
@@ -1478,13 +2003,14 @@ function buildRecommendedCourses(sampleTerrain, bridges) {
 // =========================================================================
 async function main() {
   const t0 = Date.now();
-  console.log('=== 동작구 -> 용산구 3D 시뮬레이터 (B안: 전수 상가 + 건축물대장) 빌드 시작 ===');
+  console.log('=== 동작·여의도·용산 3D 시뮬레이터 v3.0 (고해상도 PBR + z17 + 건물정밀 융합) 빌드 시작 ===');
 
   const bbox = `${MIN_LAT},${MIN_LON},${MAX_LAT},${MAX_LON}`;
-  const [adminJson, wpJson, roadsJson, overturePlaces] = await Promise.all([
-    queryOverpass('osm_admin_places', `[out:json][timeout:60];(relation(2414774);relation(2419955););out geom;(node["place"~"^(quarter|suburb|neighbourhood)$"](${bbox});node["railway"="station"](${bbox});node["amenity"="bicycle_rental"](${bbox}););out tags center;`),
+  const [adminJson, wpJson, roadsJson, osmBpJson, overturePlaces] = await Promise.all([
+    queryOverpass('osm_admin_places_v3', `[out:json][timeout:60];(relation(2414774);relation(2419955);relation(9645421);relation(3879672););out geom;(node["place"~"^(quarter|suburb|neighbourhood)$"](${bbox});node["railway"="station"](${bbox});node["amenity"="bicycle_rental"](${bbox}););out tags center;`),
     queryOverpass('osm_water_parks', `[out:json][timeout:60];(relation["name"="한강"]["water"="river"](${bbox});relation["natural"="water"]["water"="river"](${bbox});way["waterway"="riverbank"](${bbox});way["natural"="water"]["name"~"한강|거울못|보라매"](${bbox});relation["name"="노들섬"](${bbox});way["name"="노들섬"](${bbox});way["leisure"="park"](${bbox});relation["leisure"="park"](${bbox});way["landuse"="forest"](${bbox});relation["landuse"="forest"](${bbox});way["landuse"="cemetery"]["name"~"현충원"](${bbox}););out geom;`),
     queryOverpass('osm_roads_cycleways', `[out:json][timeout:60];(way["highway"~"^(motorway|trunk|primary|secondary|tertiary|cycleway)$"](${bbox});way["bicycle"="designated"](${bbox});way["cycleway"~"^(track|lane|shared_lane)$"](${bbox}););out geom;`),
+    queryOverpass('osm_buildings_parts_v3', `[out:json][timeout:90];(way["landuse"="residential"]["name"](${bbox});relation["landuse"="residential"]["name"](${bbox});way["building:part"](${bbox});way["building"]["name"](${bbox});way["building"]["building:levels"](${bbox});way["building"]["height"](${bbox}););out geom tags;`),
     loadOverturePlacesInBbox(),
   ]);
 
@@ -1501,6 +2027,8 @@ async function main() {
   };
   const dongjakRings = extractRelOuterRings(2414774);
   const yongsanRings = extractRelOuterRings(2419955);
+  let yeouidoRings = extractRelOuterRings(9645421);
+  if (yeouidoRings.length === 0) yeouidoRings = extractRelOuterRings(3879672);
 
   const dongs = [], stations = [], bikeRentals = [];
   for (const e of adminJson.elements) {
@@ -1543,7 +2071,7 @@ async function main() {
   }
 
   const [{ sampleTerrain }] = await Promise.all([buildTerrain(waterPolys, nodeulseomRings), buildAerialOrtho()]);
-  const fusion = await buildBuildingsAndStores(dongjakRings, yongsanRings, sampleTerrain, semasStores, bldRegistry, overturePlaces);
+  const fusion = await buildBuildingsAndStores(dongjakRings, yongsanRings, yeouidoRings, osmBpJson, sampleTerrain, semasStores, bldRegistry, overturePlaces);
 
   const bridges = buildBridgeDecks(sampleTerrain);
   const cycleways = [], mainRoads = [];
@@ -1559,6 +2087,7 @@ async function main() {
 
   const courses = buildRecommendedCourses(sampleTerrain, bridges);
   const landmarks = [
+    { id: 'twinpark', name: '래미안트윈파크', district: '동작구', lat: 37.5140, lon: 126.9508, kind: 'landmark', elev: 83 },
     { id: 'n_tower', name: '남산 N서울타워', district: '용산구', lat: 37.5512, lon: 126.9882, kind: 'landmark', elev: sampleTerrain(...toWorld(37.5512, 126.9882)) },
     { id: 'nodeulseom', name: '노들섬 복합문화공간', district: '용산구', lat: 37.5176, lon: 126.9562, kind: 'landmark', elev: sampleTerrain(...toWorld(37.5176, 126.9562)) },
     { id: 'yongsan_st', name: '용산역·아이파크몰', district: '용산구', lat: 37.5299, lon: 126.9648, kind: 'landmark', elev: sampleTerrain(...toWorld(37.5299, 126.9648)) },
@@ -1573,10 +2102,13 @@ async function main() {
     { id: 'dongjak_br', name: '동작대교 구름카페', district: '동작구↔용산구', lat: 37.5065, lon: 126.9811, kind: 'landmark', elev: 23.2 },
     { id: 'jamsu_br', name: '잠수교·반포대교', district: '서초구↔용산구', lat: 37.5158, lon: 126.9946, kind: 'landmark', elev: 10.4 },
     { id: 'itaewon', name: '이태원·해방촌', district: '용산구', lat: 37.5345, lon: 126.9946, kind: 'landmark', elev: sampleTerrain(...toWorld(37.5345, 126.9946)) },
-    { id: 'sangdo', name: '상도·장승배기', district: '동작구', lat: 37.5048, lon: 126.9392, kind: 'landmark', elev: sampleTerrain(...toWorld(37.5048, 126.9392)) },
-    { id: 'sadang', name: '사당·이수역', district: '동작구', lat: 37.4864, lon: 126.9822, kind: 'landmark', elev: sampleTerrain(...toWorld(37.4864, 126.9822)) },
     { id: 'ichon_park', name: '이촌한강공원', district: '용산구', lat: 37.5192, lon: 126.9685, kind: 'landmark', elev: sampleTerrain(...toWorld(37.5192, 126.9685)) },
-    { id: '63square', name: '여의도 63스퀘어', district: '영등포구', lat: 37.5194, lon: 126.9403, kind: 'landmark', elev: 252 },
+    { id: '63square', name: '여의도 63스퀘어', district: '여의도', lat: 37.5198, lon: 126.9402, kind: 'landmark', elev: 252 },
+    { id: 'parc1', name: '더현대 서울·파크원', district: '여의도', lat: 37.5263, lon: 126.9278, kind: 'landmark', elev: 322 },
+    { id: 'ifc', name: '여의도 IFC·콘래드', district: '여의도', lat: 37.5252, lon: 126.9258, kind: 'landmark', elev: 283 },
+    { id: 'assembly', name: '국회의사당', district: '여의도', lat: 37.5318, lon: 126.9142, kind: 'landmark', elev: 45 },
+    { id: 'lgtwin', name: 'LG트윈타워', district: '여의도', lat: 37.5279, lon: 126.9293, kind: 'landmark', elev: 144 },
+    { id: 'yeouido_park', name: '여의도한강공원', district: '여의도', lat: 37.5284, lon: 126.9344, kind: 'landmark', elev: 12 },
   ];
 
   const rentalsInBounds = bikeRentals.filter((r) => r.lat >= MIN_LAT && r.lat <= MAX_LAT && r.lon >= MIN_LON && r.lon <= MAX_LON).slice(0, 450);
@@ -1587,6 +2119,7 @@ async function main() {
   const vectors = {
     dongjakRings: dongjakRings.map((r) => simplifyPolyline(r.map(([la, lo]) => { const [x, z] = toWorld(la, lo); return [+x.toFixed(1), +z.toFixed(1)]; }), 100)),
     yongsanRings: yongsanRings.map((r) => simplifyPolyline(r.map(([la, lo]) => { const [x, z] = toWorld(la, lo); return [+x.toFixed(1), +z.toFixed(1)]; }), 100)),
+    yeouidoRings: yeouidoRings.map((r) => simplifyPolyline(r.map(([la, lo]) => { const [x, z] = toWorld(la, lo); return [+x.toFixed(1), +z.toFixed(1)]; }), 100)),
     nodeulseomRings: nodeulseomRings.map((r) => simplifyPolyline(r.map(([la, lo]) => { const [x, z] = toWorld(la, lo); return [+x.toFixed(1), +z.toFixed(1)]; }), 64)),
     dongs: dongs.filter((d) => d.lat >= MIN_LAT && d.lat <= MAX_LAT && d.lon >= MIN_LON && d.lon <= MAX_LON),
     stations: uniqueStations,
@@ -1614,7 +2147,7 @@ async function main() {
   fs.writeFileSync(path.join(OUT_DIR, 'search_index.json'), JSON.stringify(searchItems));
 
   const meta = {
-    version: '2.0.0',
+    version: '3.0.0',
     generatedAt: new Date().toISOString(),
     originLat: ORIGIN_LAT, originLon: ORIGIN_LON,
     minLat: MIN_LAT, maxLat: MAX_LAT, minLon: MIN_LON, maxLon: MAX_LON,

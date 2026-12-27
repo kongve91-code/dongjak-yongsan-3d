@@ -46,6 +46,7 @@ declare global {
       simulateSteps: (action: string, steps?: number, fixedDt?: number) => Record<string, unknown>;
       setCameraOffsets: (yaw: number, pitch: number) => void;
       inspectBuilding: (bIdx: number) => Record<string, unknown>;
+      findBuildingByName: (substr: string) => number;
       inspectNearestShopBuilding: () => Record<string, unknown>;
       getStoreStats: () => Record<string, unknown>;
       waitForFullLoad: () => Promise<Record<string, unknown>>;
@@ -381,20 +382,22 @@ async function boot() {
 
   const gpuInfo = detectIntegratedGpu(renderer);
   let qualityMode: QualityMode = isMobileLike || gpuInfo.isIntegrated ? 'eco' : 'high';
-  let loaded4kOrtho = false;
-  let loading4kOrtho = false;
+  let loadedHdOrtho = false;
+  let loadingHdOrtho = false;
+  let hdOrthoPromise: Promise<void> | null = null;
 
   const getTargetDpr = (mode: QualityMode) => {
     const dpr = window.devicePixelRatio || 1;
-    if (mode === 'eco') return Math.min(dpr, isMobileLike ? 1.15 : 1.2);
-    return Math.min(dpr, isMobileLike ? 1.35 : 1.5);
+    if (mode === 'eco') return Math.min(dpr, isMobileLike ? 1.15 : 1.3);
+    return Math.min(dpr, isMobileLike ? 1.5 : 2.0);
   };
 
   renderer.setPixelRatio(getTargetDpr(qualityMode));
   renderer.setSize(window.innerWidth, window.innerHeight);
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
-  renderer.toneMappingExposure = 1.08;
-  renderer.shadowMap.enabled = false;
+  renderer.toneMappingExposure = 1.06;
+  renderer.shadowMap.enabled = qualityMode === 'high';
+  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
   root.appendChild(renderer.domElement);
 
   const buildingData = parseBuildingsBinary(buildingsAb);
@@ -431,38 +434,50 @@ async function boot() {
     composer.addPass(new OutputPass());
   };
 
-  const hemiLight = new THREE.HemisphereLight(0xdbeafe, 0x475569, 0.95);
-  const sunLight = new THREE.DirectionalLight(0xfff6e5, 1.9);
-  sunLight.position.set(-1800, 2600, 1400);
-  sunLight.castShadow = false;
-  const fillLight = new THREE.DirectionalLight(0x93c5fd, 0.45);
+  const hemiLight = new THREE.HemisphereLight(0xdbeafe, 0x475569, 0.92);
+  const sunLight = new THREE.DirectionalLight(0xfff6e5, 2.05);
+  const currentSunDir = new THREE.Vector3(-0.56, 0.68, 0.47).normalize();
+  sunLight.position.copy(currentSunDir).multiplyScalar(1100);
+  sunLight.castShadow = qualityMode === 'high';
+  sunLight.shadow.mapSize.set(2048, 2048);
+  sunLight.shadow.camera.near = 100;
+  sunLight.shadow.camera.far = 2600;
+  sunLight.shadow.camera.left = -460;
+  sunLight.shadow.camera.right = 460;
+  sunLight.shadow.camera.top = 460;
+  sunLight.shadow.camera.bottom = -460;
+  sunLight.shadow.bias = -0.0004;
+  sunLight.shadow.normalBias = 0.035;
+  const fillLight = new THREE.DirectionalLight(0x93c5fd, 0.42);
   fillLight.position.set(1600, 1000, -1400);
-  scene.add(hemiLight, sunLight, fillLight);
+  scene.add(hemiLight, sunLight, sunLight.target, fillLight);
 
   const sky = createSkyDome();
   scene.add(sky.mesh, sky.stars);
 
-  setLoading(48, '한강 5대 교량·랜드마크·자전거도로 배치 중...');
+  setLoading(48, '한강 9대 교량·여의도·랜드마크·자전거도로 배치 중...');
   await nextPaint();
 
+  const maxAniso = renderer.capabilities.getMaxAnisotropy();
   const terrainAndWater = new TerrainAndWater(
     meta,
     terrainGrid,
     null,
     vectors,
     sampler,
-    renderer.capabilities.getMaxAnisotropy(),
+    maxAniso,
     qualityMode === 'eco'
   );
   const bridgesAndLandmarks = new BridgesAndLandmarks(meta, vectors, sampler);
   const roadAndCourse = new RoadAndCourseRenderer(vectors, sampler, qualityMode === 'eco');
 
-  setLoading(56, '동작·용산 4.3만 동 3D 건물 청크 생성 중...');
+  setLoading(56, '동작·여의도·용산 4.6만 동 3D 건물 청크 생성 중...');
   await nextPaint();
 
   const buildings = await BuildingRenderer.create(
     meta,
     buildingData,
+    maxAniso,
     (done, total) => {
       setLoading(56 + Math.round((done / total) * 38), `3D 건물 청크 생성 중 (${done}/${total})...`);
     },
@@ -576,84 +591,97 @@ async function boot() {
   window.addEventListener('pointerup', endLook);
   window.addEventListener('pointercancel', endLook);
 
+  const startHdOrthoStream = () => {
+    if (loadedHdOrtho || loadingHdOrtho) return hdOrthoPromise;
+    loadingHdOrtho = true;
+    hdOrthoPromise = Promise.all([
+      loadTextureFast(dataUrl('aerial_ortho_west.jpg')),
+      loadTextureFast(dataUrl('aerial_ortho_east.jpg')),
+    ])
+      .then(([westTex, eastTex]) => {
+        loadedHdOrtho = true;
+        terrainAndWater.setHdDualAerialTextures(westTex, eastTex);
+      })
+      .catch((err) => {
+        console.warn('HD z17 dual ortho load failed:', err);
+        loadingHdOrtho = false;
+      });
+    return hdOrthoPromise;
+  };
+
   const applyQualityMode = (next: QualityMode) => {
     qualityMode = next;
     renderer.setPixelRatio(getTargetDpr(qualityMode));
     renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.shadowMap.enabled = next === 'high';
+    sunLight.castShadow = next === 'high' && currentTheme !== 'night';
     if (next === 'high') {
       ensureComposer();
       composer?.setPixelRatio(getTargetDpr(qualityMode));
       composer?.setSize(window.innerWidth, window.innerHeight);
       bloomPass?.resolution.set(window.innerWidth, window.innerHeight);
+      startHdOrthoStream();
     }
     hud.setQualityUI(qualityMode);
-    if (next === 'high' && !loaded4kOrtho && !loading4kOrtho) {
-      loading4kOrtho = true;
-      loadTextureFast(dataUrl('aerial_ortho.jpg'))
-        .then((tex) => {
-          loaded4kOrtho = true;
-          terrainAndWater.setAerialTexture(tex);
-        })
-        .catch(() => {
-          loading4kOrtho = false;
-        });
-    }
   };
 
   const applyTheme = (theme: ThemeId) => {
     currentTheme = theme;
-    const sunDir = new THREE.Vector3();
     if (theme === 'aerial') {
       sunLight.color.setHex(0xfff6e5);
-      sunLight.intensity = 1.9;
-      sunLight.position.set(-1800, 2600, 1400);
+      sunLight.intensity = 2.05;
+      currentSunDir.set(-1800, 2600, 1400).normalize();
+      sunLight.castShadow = qualityMode === 'high';
       hemiLight.color.setHex(0xdbeafe);
       hemiLight.groundColor.setHex(0x475569);
-      hemiLight.intensity = 0.88;
+      hemiLight.intensity = 0.85;
       (scene.fog as THREE.FogExp2).color.setHex(0xcce2f7);
-      (scene.fog as THREE.FogExp2).density = 0.00012;
+      (scene.fog as THREE.FogExp2).density = 0.000105;
       scene.environmentIntensity = 0.24;
       renderer.toneMappingExposure = 1.02;
     } else if (theme === 'twin') {
       sunLight.color.setHex(0x7dd3fc);
-      sunLight.intensity = 1.2;
-      sunLight.position.set(1400, 2200, -1000);
+      sunLight.intensity = 1.25;
+      currentSunDir.set(1400, 2200, -1000).normalize();
+      sunLight.castShadow = false;
       hemiLight.color.setHex(0x1e3a5f);
       hemiLight.groundColor.setHex(0x0b1526);
       hemiLight.intensity = 0.72;
       (scene.fog as THREE.FogExp2).color.setHex(0x0d1a2e);
-      (scene.fog as THREE.FogExp2).density = 0.00011;
+      (scene.fog as THREE.FogExp2).density = 0.00010;
       scene.environmentIntensity = 0.08;
       renderer.toneMappingExposure = 1.02;
     } else if (theme === 'sunset') {
       sunLight.color.setHex(0xff9448);
-      sunLight.intensity = 2.05;
-      sunLight.position.set(-3400, 430, -120);
+      sunLight.intensity = 2.1;
+      currentSunDir.set(-3400, 520, -120).normalize();
+      sunLight.castShadow = qualityMode === 'high';
       hemiLight.color.setHex(0xf9a870);
       hemiLight.groundColor.setHex(0x2a1f3d);
       hemiLight.intensity = 0.62;
       (scene.fog as THREE.FogExp2).color.setHex(0xc96c4c);
-      (scene.fog as THREE.FogExp2).density = 0.00015;
+      (scene.fog as THREE.FogExp2).density = 0.000135;
       scene.environmentIntensity = 0.14;
-      renderer.toneMappingExposure = 0.94;
+      renderer.toneMappingExposure = 0.96;
     } else {
       sunLight.color.setHex(0x6366f1);
-      sunLight.intensity = 0.52;
-      sunLight.position.set(1200, 1800, 1000);
+      sunLight.intensity = 0.54;
+      currentSunDir.set(1200, 1800, 1000).normalize();
+      sunLight.castShadow = false;
       hemiLight.color.setHex(0x1e293b);
       hemiLight.groundColor.setHex(0x090f1d);
       hemiLight.intensity = 0.44;
       (scene.fog as THREE.FogExp2).color.setHex(0x070e1d);
-      (scene.fog as THREE.FogExp2).density = 0.00013;
+      (scene.fog as THREE.FogExp2).density = 0.00012;
       scene.environmentIntensity = 0.03;
       renderer.toneMappingExposure = 1.04;
     }
-    sunDir.copy(sunLight.position).normalize();
-    sky.updateTheme(theme, sunDir);
+    sunLight.position.copy(sunLight.target.position).addScaledVector(currentSunDir, 1100);
+    sky.updateTheme(theme, currentSunDir);
     if (qualityMode === 'high' && theme !== 'aerial') {
       ensureComposer();
     }
-    terrainAndWater.applyTheme(theme, sunDir);
+    terrainAndWater.applyTheme(theme, currentSunDir);
     buildings.applyTheme(theme);
     bridgesAndLandmarks.applyTheme(theme);
     roadAndCourse.applyTheme(theme);
@@ -777,6 +805,25 @@ async function boot() {
       const [lat, lon] = worldToLatLon(meta, c.x, c.z + c.radius + 14);
       teleportTo(lat, lon, mode, 0, mode === 'flight' ? c.y + 42 : undefined);
       openInspector(bIdx);
+    },
+    onFocusLatLonBuilding: (lat, lon, mode) => {
+      const [tx, tz] = latLonToWorld(meta, lat, lon);
+      const bIdx = sampler.findNearestBuildingAt(tx, tz, 36);
+      if (bIdx >= 0) {
+        const c = buildings.getBuildingCenter(bIdx);
+        if (c) {
+          const backDist = c.radius + (mode === 'flight' ? 95 : 22);
+          const standX = c.x + backDist * 0.65;
+          const standZ = c.z + backDist * 0.76;
+          const hDeg = (Math.atan2(c.x - standX, -(c.z - standZ)) * 180) / Math.PI;
+          const [camLat, camLon] = worldToLatLon(meta, standX, standZ);
+          teleportTo(camLat, camLon, mode, hDeg, mode === 'flight' ? Math.max(c.y + 18, 95) : undefined);
+          if (mode === 'flight') camPitchOffset = -0.20;
+          openInspector(bIdx);
+          return;
+        }
+      }
+      teleportTo(lat, lon, mode);
     },
     onFocusStore: (sIdx) => {
       if (!storesMeta) return;
@@ -1119,6 +1166,17 @@ async function boot() {
       sound.update(dt, flightCtrl.speed, 'flight', false, isDown('ShiftLeft'));
     }
 
+    const focusX = simMode === 'bicycle' ? bikeCtrl.x : flightCtrl.x;
+    const focusY = simMode === 'bicycle' ? bikeCtrl.y : flightCtrl.y;
+    const focusZ = simMode === 'bicycle' ? bikeCtrl.z : flightCtrl.z;
+
+    if (sunLight.castShadow) {
+      const snapX = Math.round(focusX / 16) * 16;
+      const snapZ = Math.round(focusZ / 16) * 16;
+      sunLight.target.position.set(snapX, Math.max(meta.waterLevel, focusY), snapZ);
+      sunLight.position.copy(sunLight.target.position).addScaledVector(currentSunDir, 1100);
+    }
+
     sky.mesh.position.set(camera.position.x, 0, camera.position.z);
     sky.stars.position.set(camera.position.x, 0, camera.position.z);
     sky.updateTime(elapsed);
@@ -1127,14 +1185,7 @@ async function boot() {
     bridgesAndLandmarks.update(dt, elapsed);
     roadAndCourse.update(dt, elapsed);
     if (signboards) {
-      signboards.update(
-        elapsed,
-        simMode === 'bicycle' ? bikeCtrl.x : flightCtrl.x,
-        simMode === 'bicycle' ? bikeCtrl.y : flightCtrl.y,
-        simMode === 'bicycle' ? bikeCtrl.z : flightCtrl.z,
-        camera,
-        simMode === 'flight'
-      );
+      signboards.update(elapsed, focusX, focusY, focusZ, camera, simMode === 'flight');
     }
 
     if (doRender) {
@@ -1159,16 +1210,20 @@ async function boot() {
     setTimeout(() => overlay.remove(), 420);
   }, 120);
 
-  // Stage 2: Seamless background attachment of 2K satellite ortho + 45k stores & signboards
+  // Stage 2: Seamless background attachment of 2K preview -> dual z17 HD ortho + 54k stores & upper-wall dong badges
   ortho2kPromise.then((tex) => {
-    if (tex && !loaded4kOrtho) {
-      terrainAndWater.setAerialTexture(tex);
+    if (tex && !loadedHdOrtho) {
+      terrainAndWater.setPreviewAerialTexture(tex);
     }
   });
+  if (qualityMode === 'high') {
+    startHdOrthoStream();
+  }
 
   storesPromise.then((sm) => {
     if (!sm) return;
     storesMeta = sm;
+    buildings.setBuildingNames(sm);
     signboards = new SignboardManager(sm, isMobileLike, qualityMode === 'eco', (bIdx, sIdx) => {
       if (bIdx >= 0) {
         openInspector(bIdx);
@@ -1250,6 +1305,13 @@ async function boot() {
         storeCount: signboards ? signboards.getStoresForBuilding(bIdx).length : 0,
       };
     },
+    findBuildingByName: (substr: string) => {
+      if (!storesMeta) return -1;
+      for (let i = 0; i < storesMeta.bName.length; i++) {
+        if ((storesMeta.bName[i] || '').includes(substr)) return i;
+      }
+      return -1;
+    },
     inspectNearestShopBuilding: () => {
       if (!storesMeta) return { found: false, reason: 'stores_loading' };
       const px = simMode === 'bicycle' ? bikeCtrl.x : flightCtrl.x;
@@ -1278,7 +1340,7 @@ async function boot() {
     },
     getStoreStats,
     waitForFullLoad: async () => {
-      await Promise.all([ortho2kPromise, storesPromise]);
+      await Promise.all([ortho2kPromise, storesPromise, hdOrthoPromise ?? Promise.resolve()]);
       await nextPaint();
       return getStoreStats();
     },
@@ -1289,6 +1351,8 @@ async function boot() {
       textures: renderer.info.memory.textures,
       pixelRatio: Number(renderer.getPixelRatio().toFixed(2)),
       qualityMode,
+      hdOrthoLoaded: loadedHdOrtho,
+      shadowsEnabled: renderer.shadowMap.enabled,
       gpuName: gpuInfo.gpuName,
       bootStage1Ms,
       bootStage2Ms,
