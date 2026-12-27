@@ -78,6 +78,50 @@ export class TerrainAndWater {
       metalness: 0.02,
       color: new THREE.Color(this.hasRealOrtho ? 0xffffff : 0x3d4c43),
     });
+    // Subtle close-range world-space micro-detail so ground stays crisp at street level
+    this.terrainMat.onBeforeCompile = (shader) => {
+      shader.vertexShader = shader.vertexShader
+        .replace('#include <common>', '#include <common>\nvarying vec3 vTerrWorldPos;')
+        .replace(
+          '#include <worldpos_vertex>',
+          '#include <worldpos_vertex>\nvTerrWorldPos = (modelMatrix * vec4(transformed, 1.0)).xyz;'
+        );
+      shader.fragmentShader = shader.fragmentShader
+        .replace(
+          '#include <common>',
+          /* glsl */ `
+          #include <common>
+          varying vec3 vTerrWorldPos;
+          float tHash(vec2 p) {
+            return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+          }
+          float tNoise(vec2 p) {
+            vec2 i = floor(p);
+            vec2 f = fract(p);
+            vec2 u = f * f * (3.0 - 2.0 * f);
+            return mix(
+              mix(tHash(i), tHash(i + vec2(1.0, 0.0)), u.x),
+              mix(tHash(i + vec2(0.0, 1.0)), tHash(i + vec2(1.0, 1.0)), u.x),
+              u.y
+            );
+          }
+          `
+        )
+        .replace(
+          '#include <color_fragment>',
+          /* glsl */ `
+          #include <color_fragment>
+          float tDist = length(cameraPosition - vTerrWorldPos);
+          float detailFade = 1.0 - smoothstep(140.0, 420.0, tDist);
+          if (detailFade > 0.01) {
+            float g1 = tNoise(vTerrWorldPos.xz * 0.55);
+            float g2 = tNoise(vTerrWorldPos.xz * 0.14);
+            float micro = ((g1 * 0.55 + g2 * 0.45) - 0.5) * 0.14 * detailFade;
+            diffuseColor.rgb *= (1.0 + micro);
+          }
+          `
+        );
+    };
 
     this.terrainMesh = new THREE.Mesh(geom, this.terrainMat);
     this.terrainMesh.position.set(
@@ -130,33 +174,37 @@ export class TerrainAndWater {
 
         void main() {
           vec2 p = vWorldPos.xz;
+          float camDist = length(cameraPosition - vWorldPos);
+          float distFade = exp(-camDist * 0.00042);
+
           float h1 = wave(p, normalize(vec2(1.0, 0.19)), 0.031, 0.9);
           float h2 = wave(p, normalize(vec2(-0.57, 0.82)), 0.053, 1.3);
           float h3 = wave(p, normalize(vec2(0.37, -0.93)), 0.097, 1.75);
           float h4 = wave(p, normalize(vec2(0.81, 0.59)), 0.017, 0.6);
-          float h5 = wave(p, normalize(vec2(-0.91, -0.41)), 0.163, 2.2);
+          float h5 = wave(p, normalize(vec2(-0.91, -0.41)), 0.163, 2.2) * distFade;
+          float h6 = wave(p, normalize(vec2(0.45, 0.89)), 0.27, 2.8) * distFade;
 
           vec3 n = normalize(vec3(
-            h1 * 0.014 + h2 * 0.011 + h3 * 0.008 + h5 * 0.006,
+            h1 * 0.015 + h2 * 0.012 + h3 * 0.009 + h5 * 0.008 + h6 * 0.006,
             1.0,
-            h2 * 0.012 - h3 * 0.009 + h4 * 0.013 + h5 * 0.005
+            h2 * 0.013 - h3 * 0.010 + h4 * 0.014 + h5 * 0.006 - h6 * 0.005
           ));
           vec3 v = normalize(cameraPosition - vWorldPos);
-          float fresnel = pow(1.0 - max(dot(n, v), 0.0), 3.4);
+          float fresnel = pow(1.0 - max(dot(n, v), 0.0), 3.1);
 
-          vec3 base = mix(uDeepColor, uWaterColor, 0.55 + 0.22 * (h4 * 0.6 + h1 * 0.4));
-          vec3 col = mix(base, uSkyColor, clamp(fresnel * 0.82 + 0.10, 0.0, 0.88));
+          vec3 base = mix(uDeepColor, uWaterColor, 0.52 + 0.24 * (h4 * 0.6 + h1 * 0.4));
+          vec3 col = mix(base, uSkyColor, clamp(fresnel * 0.86 + 0.11, 0.0, 0.92));
 
-          // Smooth sun-glint / moon-glint reflection
+          // Crisp sun-glitter / moon-glint reflection
           vec3 hVec = normalize(uSunDir + v);
-          float spec = pow(max(dot(n, hVec), 0.0), 120.0) * 1.15 * uGlintStrength;
-          float broadSpec = pow(max(dot(n, hVec), 0.0), 14.0) * 0.24 * uGlintStrength;
+          float spec = pow(max(dot(n, hVec), 0.0), 140.0) * 1.45 * uGlintStrength;
+          float broadSpec = pow(max(dot(n, hVec), 0.0), 16.0) * 0.26 * uGlintStrength;
           col += uSunColor * (spec + broadSpec);
 
-          float foam = smoothstep(0.85, 0.99, 0.5 + 0.5 * h1 * h3) * 0.035;
+          float foam = smoothstep(0.84, 0.98, 0.5 + 0.5 * h1 * h3) * 0.04 * distFade;
           col += vec3(foam);
 
-          gl_FragColor = vec4(col, 0.91);
+          gl_FragColor = vec4(col, 0.92);
         }
       `,
     });
@@ -306,24 +354,28 @@ export class TerrainAndWater {
     if (positions.length === 0) return;
     const crownGeom = new THREE.DodecahedronGeometry(4.6, 0);
     crownGeom.translate(0, 5.2, 0);
-    const crownMat = new THREE.MeshStandardMaterial({
-      color: 0xffffff,
-      roughness: 0.92,
-      metalness: 0.0,
-    });
-    const inst = new THREE.InstancedMesh(crownGeom, crownMat, positions.length);
+    const crownMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.92, metalness: 0.0 });
+
+    const pineGeom = new THREE.ConeGeometry(3.8, 10.5, 6);
+    pineGeom.translate(0, 5.4, 0);
+
+    const pinePositions = positions.filter((_, i) => i % 5 === 0);
+    const broadPositions = positions.filter((_, i) => i % 5 !== 0);
+
     const dummy = new THREE.Object3D();
     const color = new THREE.Color();
-    const palette = [0x2f5f35, 0x3b733e, 0x264e2e, 0x4b7f41, 0x5c803b];
+    const broadPalette = [0x2f5f35, 0x3b733e, 0x264e2e, 0x4b7f41, 0x5c803b, 0x6f8f45];
+    const pinePalette = [0x1f4d2e, 0x275934, 0x1b4328, 0x336339];
 
-    for (let i = 0; i < positions.length; i++) {
-      const p = positions[i];
+    const inst = new THREE.InstancedMesh(crownGeom, crownMat, broadPositions.length);
+    for (let i = 0; i < broadPositions.length; i++) {
+      const p = broadPositions[i];
       dummy.position.set(p.x, p.y - 0.5, p.z);
       dummy.rotation.set(0, p.tint * Math.PI * 2, 0);
       dummy.scale.set(p.scale, p.scale * (0.88 + p.tint * 0.35), p.scale);
       dummy.updateMatrix();
       inst.setMatrixAt(i, dummy.matrix);
-      color.setHex(palette[Math.floor(p.tint * palette.length) % palette.length]);
+      color.setHex(broadPalette[Math.floor(p.tint * broadPalette.length) % broadPalette.length]);
       inst.setColorAt(i, color);
     }
     inst.instanceMatrix.needsUpdate = true;
@@ -331,6 +383,25 @@ export class TerrainAndWater {
     inst.castShadow = false;
     inst.receiveShadow = false;
     this.treeGroup.add(inst);
+
+    if (pinePositions.length > 0) {
+      const pineInst = new THREE.InstancedMesh(pineGeom, crownMat, pinePositions.length);
+      for (let i = 0; i < pinePositions.length; i++) {
+        const p = pinePositions[i];
+        dummy.position.set(p.x, p.y - 0.5, p.z);
+        dummy.rotation.set(0, p.tint * Math.PI * 2, 0);
+        dummy.scale.set(p.scale * 0.9, p.scale * (0.95 + p.tint * 0.4), p.scale * 0.9);
+        dummy.updateMatrix();
+        pineInst.setMatrixAt(i, dummy.matrix);
+        color.setHex(pinePalette[Math.floor(p.tint * pinePalette.length) % pinePalette.length]);
+        pineInst.setColorAt(i, color);
+      }
+      pineInst.instanceMatrix.needsUpdate = true;
+      if (pineInst.instanceColor) pineInst.instanceColor.needsUpdate = true;
+      pineInst.castShadow = false;
+      pineInst.receiveShadow = false;
+      this.treeGroup.add(pineInst);
+    }
   }
 
   applyTheme(theme: ThemeId, sunDir: THREE.Vector3) {
@@ -378,7 +449,7 @@ export class TerrainAndWater {
       this.waterUniforms.uDeepColor.value.set('#1a2335');
       this.waterUniforms.uSkyColor.value.set('#f59e5a');
       this.waterUniforms.uSunColor.value.set('#ff9b42');
-      this.waterUniforms.uGlintStrength.value = 1.65;
+      this.waterUniforms.uGlintStrength.value = 0.92;
       this.twinGroup.visible = false;
       this.boundaryGroup.children.forEach((c) => {
         const l = c as THREE.Line;

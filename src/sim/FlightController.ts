@@ -137,6 +137,6 @@ export class FlightController {
     avatar.root.rotation.y = -this.heading;
     avatar.root.rotation.x = this.pitch;
     avatar.root.rotation.z = -this.roll;
-    avatar.update(input.boost, this.subMode === 'glider');
+    avatar.update(input.boost, this.subMode === 'glider', this.roll, this.pitch);
   }
 }

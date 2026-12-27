@@ -114,8 +114,10 @@ export class SignboardManager {
     this.atlasTex.magFilter = THREE.LinearFilter;
     this.atlasTex.flipY = false;
 
-    const posArr = new Float32Array(this.maxQuads * 6 * 3);
-    const uvArr = new Float32Array(this.maxQuads * 6 * 2);
+    // Single dynamic mesh for horizontal wall signs + double-sided projecting blade signs (1 draw call!)
+    const maxVerts = this.maxQuads * 18;
+    const posArr = new Float32Array(maxVerts * 3);
+    const uvArr = new Float32Array(maxVerts * 2);
     this.posAttr = new THREE.BufferAttribute(posArr, 3);
     this.posAttr.setUsage(THREE.DynamicDrawUsage);
     this.uvAttr = new THREE.BufferAttribute(uvArr, 2);
@@ -310,11 +312,41 @@ export class SignboardManager {
       let atlasDirty = false;
       const signW = 3.0;
       const signH = 0.78;
+      const bladeD0 = 0.12;
+      const bladeD1 = 1.08;
+      const bladeH = 0.62;
       const invW = 1 / this.atlasCanvas.width;
       const invH = 1 / this.atlasCanvas.height;
+      let vertOut = 0;
+
+      const writeQuad = (
+        ax: number, ay: number, az: number,
+        bx: number, by: number, bz: number,
+        cx: number, cy: number, cz: number,
+        dx: number, dy: number, dz: number,
+        u0: number, v0: number, u1: number, v1: number
+      ) => {
+        const p = vertOut * 3;
+        const uv = vertOut * 2;
+        posArr[p] = ax; posArr[p + 1] = ay; posArr[p + 2] = az;
+        posArr[p + 3] = bx; posArr[p + 4] = by; posArr[p + 5] = bz;
+        posArr[p + 6] = cx; posArr[p + 7] = cy; posArr[p + 8] = cz;
+        posArr[p + 9] = ax; posArr[p + 10] = ay; posArr[p + 11] = az;
+        posArr[p + 12] = cx; posArr[p + 13] = cy; posArr[p + 14] = cz;
+        posArr[p + 15] = dx; posArr[p + 16] = dy; posArr[p + 17] = dz;
+
+        uvArr[uv] = u0; uvArr[uv + 1] = v1;
+        uvArr[uv + 2] = u1; uvArr[uv + 3] = v1;
+        uvArr[uv + 4] = u1; uvArr[uv + 5] = v0;
+        uvArr[uv + 6] = u0; uvArr[uv + 7] = v1;
+        uvArr[uv + 8] = u1; uvArr[uv + 9] = v0;
+        uvArr[uv + 10] = u0; uvArr[uv + 11] = v0;
+        vertOut += 6;
+      };
 
       for (let q = 0; q < pickN; q++) {
         const sIdx = candidates[q].idx;
+        const d2 = candidates[q].d2;
         const { slot, dirty } = this.ensureSlot(sIdx);
         if (dirty) atlasDirty = true;
 
@@ -322,18 +354,14 @@ export class SignboardManager {
         const sy = this.data.sY[sIdx];
         const sz = this.data.sZ[sIdx];
         const yawRad = (this.data.sYaw[sIdx] * Math.PI) / 180;
-        const rx = -Math.cos(yawRad) * (signW * 0.5);
-        const rz = -Math.sin(yawRad) * (signW * 0.5);
+        const nx = Math.sin(yawRad);
+        const nz = -Math.cos(yawRad);
+        const rx = -Math.cos(yawRad);
+        const rz = -Math.sin(yawRad);
+        const hwx = rx * (signW * 0.5);
+        const hwz = rz * (signW * 0.5);
         const y0 = sy - signH * 0.5;
         const y1 = sy + signH * 0.5;
-
-        const pOff = q * 18;
-        posArr[pOff] = sx - rx; posArr[pOff + 1] = y0; posArr[pOff + 2] = sz - rz;
-        posArr[pOff + 3] = sx + rx; posArr[pOff + 4] = y0; posArr[pOff + 5] = sz + rz;
-        posArr[pOff + 6] = sx + rx; posArr[pOff + 7] = y1; posArr[pOff + 8] = sz + rz;
-        posArr[pOff + 9] = sx - rx; posArr[pOff + 10] = y0; posArr[pOff + 11] = sz - rz;
-        posArr[pOff + 12] = sx + rx; posArr[pOff + 13] = y1; posArr[pOff + 14] = sz + rz;
-        posArr[pOff + 15] = sx - rx; posArr[pOff + 16] = y1; posArr[pOff + 17] = sz - rz;
 
         const col = slot % ATLAS_COLS;
         const row = Math.floor(slot / ATLAS_COLS);
@@ -342,18 +370,48 @@ export class SignboardManager {
         const v0 = (row * SLOT_H + 1) * invH;
         const v1 = ((row + 1) * SLOT_H - 1) * invH;
 
-        const uOff = q * 12;
-        uvArr[uOff] = u0; uvArr[uOff + 1] = v1;
-        uvArr[uOff + 2] = u1; uvArr[uOff + 3] = v1;
-        uvArr[uOff + 4] = u1; uvArr[uOff + 5] = v0;
-        uvArr[uOff + 6] = u0; uvArr[uOff + 7] = v1;
-        uvArr[uOff + 8] = u1; uvArr[uOff + 9] = v0;
-        uvArr[uOff + 10] = u0; uvArr[uOff + 11] = v0;
+        // Horizontal wall signboard (FrontSide outward along +normal)
+        writeQuad(
+          sx - hwx, y0, sz - hwz,
+          sx + hwx, y0, sz + hwz,
+          sx + hwx, y1, sz + hwz,
+          sx - hwx, y1, sz - hwz,
+          u0, v0, u1, v1
+        );
+
+        // Projecting perpendicular Korean blade sign (돌출 간판, non-mirrored on BOTH sides!)
+        const fl = this.data.sFloor[sIdx];
+        if ((fl >= 2 || sIdx % 3 === 0) && d2 <= 78 * 78) {
+          const bx = sx + rx * (signW * 0.5 + 0.14);
+          const bz = sz + rz * (signW * 0.5 + 0.14);
+          const inX = bx + nx * bladeD0;
+          const inZ = bz + nz * bladeD0;
+          const outX = bx + nx * bladeD1;
+          const outZ = bz + nz * bladeD1;
+          const by0 = sy - bladeH * 0.5;
+          const by1 = sy + bladeH * 0.5;
+          // Side A (faces +rightVec): (in -> out) cross +Y points +rightVec!
+          writeQuad(
+            inX, by0, inZ,
+            outX, by0, outZ,
+            outX, by1, outZ,
+            inX, by1, inZ,
+            u0, v0, u1, v1
+          );
+          // Side B (faces -rightVec): (out -> in) cross +Y points -rightVec!
+          writeQuad(
+            outX, by0, outZ,
+            inX, by0, inZ,
+            inX, by1, inZ,
+            outX, by1, outZ,
+            u0, v0, u1, v1
+          );
+        }
       }
 
       this.posAttr.needsUpdate = true;
       this.uvAttr.needsUpdate = true;
-      this.geom.setDrawRange(0, pickN * 6);
+      this.geom.setDrawRange(0, vertOut);
       if (atlasDirty) this.atlasTex.needsUpdate = true;
     }
 

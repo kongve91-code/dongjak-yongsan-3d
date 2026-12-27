@@ -85,6 +85,7 @@ export class BuildingRenderer {
           '#include <color_fragment>',
           /* glsl */ `
           #include <color_fragment>
+          float bGlassMask = 0.0;
           if (uTwin > 0.5) {
             if (vStyleDist.y > 0.5 && vStyleDist.y < 1.5) {
               diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.24, 0.72, 0.88), 0.55);
@@ -93,42 +94,123 @@ export class BuildingRenderer {
             } else {
               diffuseColor.rgb = vec3(0.32, 0.39, 0.48);
             }
+          } else if (vNormalY > 0.75 && vStyleDist.x < -0.8) {
+            // Authentic Korean flat rooftops: concrete parapet wall + green/gray urethane waterproofing!
+            float rVal = -vStyleDist.x - 1.0;
+            float rStyle = floor(rVal + 0.001);
+            float rSeed = fract(rVal);
+            float edge = max(abs(vMetersUv.x), abs(vMetersUv.y));
+            float isParapet = smoothstep(0.86, 0.91, edge);
+            float innerRimShadow = smoothstep(0.79, 0.86, edge) * (1.0 - isParapet);
+            float deckMask = 1.0 - isParapet;
+
+            bool isUrethane = (rStyle < 0.5 || rStyle > 4.5 || (rStyle < 1.5 && rSeed < 0.56));
+            vec3 parapetCol = mix(diffuseColor.rgb * 1.08, vec3(0.72, 0.73, 0.74), 0.35);
+            vec3 deckCol = diffuseColor.rgb;
+            if (isUrethane) {
+              vec3 greenUre = mix(vec3(0.18, 0.45, 0.32), vec3(0.25, 0.52, 0.38), rSeed);
+              vec3 grayUre = vec3(0.39, 0.43, 0.46);
+              deckCol = (rSeed > 0.76) ? grayUre : greenUre;
+              float joint = smoothstep(0.94, 0.98, abs(fract(vMetersUv.x * 3.0) - 0.5) * 2.0)
+                + smoothstep(0.94, 0.98, abs(fract(vMetersUv.y * 3.0) - 0.5) * 2.0);
+              deckCol *= mix(1.0, 0.88, clamp(joint, 0.0, 1.0) * 0.65);
+            } else {
+              float paver = smoothstep(0.91, 0.97, abs(fract(vMetersUv.x * 4.5) - 0.5) * 2.0)
+                + smoothstep(0.91, 0.97, abs(fract(vMetersUv.y * 4.5) - 0.5) * 2.0);
+              deckCol = mix(diffuseColor.rgb * 0.96, vec3(0.55, 0.57, 0.60), 0.3);
+              deckCol *= mix(1.0, 0.88, clamp(paver, 0.0, 1.0) * 0.5);
+              float louver = step(0.32, abs(vMetersUv.x)) * step(abs(vMetersUv.x), 0.62)
+                * step(0.25, abs(vMetersUv.y)) * step(abs(vMetersUv.y), 0.55)
+                * step(0.5, fract(vMetersUv.y * 12.0));
+              deckCol *= mix(1.0, 0.72, louver * 0.35);
+            }
+            diffuseColor.rgb = mix(deckCol, parapetCol, isParapet);
+            diffuseColor.rgb *= mix(1.0, 0.74, innerRimShadow * deckMask);
           }
+
           if (vNormalY < 0.5 && vStyleDist.x >= 0.0) {
             float styleId = floor(vStyleDist.x + 0.001);
             float bSeed = fract(vStyleDist.x);
-            float floorH = (styleId >= 1.5 && styleId <= 2.5) ? 3.8 : 3.2;
-            float bayW = (styleId >= 1.5 && styleId <= 2.5) ? 2.6 : 3.5;
+            float floorH = (styleId >= 1.5 && styleId <= 2.5) ? 3.8 : (styleId >= 2.5 && styleId <= 3.5) ? 3.1 : 3.2;
+            float bayW = (styleId >= 1.5 && styleId <= 2.5) ? 2.5 : (styleId >= 2.5 && styleId <= 3.5) ? 3.8 : 3.4;
 
             vec2 cell = floor(vec2(vMetersUv.x / bayW, vMetersUv.y / floorH));
             vec2 f = fract(vec2(vMetersUv.x / bayW, vMetersUv.y / floorH));
 
             float isShopBuilding = (styleId >= 0.5 && styleId <= 1.5) ? 1.0 : 0.0;
-            float isGroundShop = isShopBuilding * step(0.35, vMetersUv.y) * step(vMetersUv.y, 3.6);
-            float isAwning = isShopBuilding * step(3.5, vMetersUv.y) * step(vMetersUv.y, 4.0);
+            float isGroundShop = isShopBuilding * step(0.32, vMetersUv.y) * step(vMetersUv.y, 3.6);
+            float isAwning = isShopBuilding * step(3.52, vMetersUv.y) * step(vMetersUv.y, 4.02);
+            float isAwningShadow = isShopBuilding * step(3.15, vMetersUv.y) * step(vMetersUv.y, 3.52);
 
             if (isGroundShop > 0.5) {
               float shopPane = step(0.08, fract(vMetersUv.x / 2.8)) * step(fract(vMetersUv.x / 2.8), 0.92);
-              vec3 storeGlass = mix(vec3(0.14, 0.20, 0.28), vec3(0.58, 0.50, 0.36), bHash(vec2(floor(vMetersUv.x / 2.8), bSeed * 20.0)) * 0.42);
-              diffuseColor.rgb = mix(vec3(0.18, 0.20, 0.23), storeGlass, shopPane);
+              float vGrad = smoothstep(0.35, 3.4, vMetersUv.y);
+              vec3 storeGlass = mix(vec3(0.11, 0.16, 0.24), vec3(0.56, 0.48, 0.34), bHash(vec2(floor(vMetersUv.x / 2.8), bSeed * 20.0)) * 0.45 * (1.0 - vGrad * 0.35));
+              diffuseColor.rgb = mix(vec3(0.16, 0.18, 0.21), storeGlass, shopPane);
+              bGlassMask = shopPane * 0.88;
             } else if (isAwning > 0.5) {
-              vec3 awnCol = mix(vec3(0.12, 0.28, 0.44), vec3(0.55, 0.19, 0.16), step(0.5, bSeed));
-              diffuseColor.rgb = awnCol;
+              float stripe = step(0.5, fract(vMetersUv.x / 0.9));
+              vec3 awnA = mix(vec3(0.11, 0.28, 0.48), vec3(0.58, 0.18, 0.15), step(0.5, bSeed));
+              vec3 awnB = mix(awnA, vec3(0.92, 0.90, 0.86), 0.72);
+              diffuseColor.rgb = mix(awnA, awnB, stripe * 0.55);
+            } else if (styleId < 0.5 && bSeed > 0.46 && vMetersUv.y < 3.0) {
+              // Villa ground-floor piloti parking recess + stone columns
+              float col = step(0.84, fract(vMetersUv.x / 3.8));
+              diffuseColor.rgb = mix(vec3(0.15, 0.16, 0.18), vec3(0.56, 0.54, 0.52), col);
+            } else if (styleId >= 1.5 && styleId <= 2.5) {
+              // Curtain-wall glass office tower with thin metallic mullions & sky tint variation
+              float mullion = step(0.08, f.x) * step(f.x, 0.92) * step(0.16, f.y) * step(f.y, 0.92);
+              float spandrel = step(0.88, f.y) + step(f.y, 0.12);
+              float pTint = bHash(cell + vec2(bSeed * 19.0, bSeed * 31.0));
+              vec3 glassCol = mix(vec3(0.18, 0.30, 0.44), vec3(0.28, 0.42, 0.54), pTint);
+              vec3 frameCol = diffuseColor.rgb * 0.62;
+              diffuseColor.rgb = mix(frameCol, glassCol, mullion * (1.0 - clamp(spandrel, 0.0, 1.0) * 0.72));
+              bGlassMask = mullion * (1.0 - clamp(spandrel, 0.0, 1.0)) * 0.92;
+            } else if (styleId >= 2.5 && styleId <= 3.5) {
+              // Korean Apartment facade: balcony spandrel rail + stairwell core strip
+              float isCore = step(mod(cell.x, 4.0), 0.5);
+              float rail = step(0.0, f.y) * step(f.y, 0.30);
+              float isWin = step(0.14, f.x) * step(f.x, 0.86) * step(0.32, f.y) * step(f.y, 0.86) * step(2.8, vMetersUv.y);
+              if (isCore > 0.5) {
+                float coreWin = step(0.34, f.x) * step(f.x, 0.66) * step(0.25, f.y) * step(f.y, 0.75);
+                diffuseColor.rgb = mix(diffuseColor.rgb * 0.90, vec3(0.16, 0.22, 0.28), coreWin * 0.75);
+                bGlassMask = coreWin * 0.65;
+              } else {
+                diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * 0.92, rail * 0.4);
+                diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.17, 0.24, 0.32), isWin * 0.72);
+                bGlassMask = isWin * 0.76;
+              }
             } else {
-              float winPadX = (styleId >= 1.5 && styleId <= 2.5) ? 0.12 : 0.20;
-              float winPadY = (styleId >= 1.5 && styleId <= 2.5) ? 0.18 : 0.26;
-              float isWin = step(winPadX, f.x) * step(f.x, 1.0 - winPadX) * step(winPadY, f.y) * step(f.y, 1.0 - winPadY);
-              float groundSkip = step(3.2, vMetersUv.y);
-              float winMask = isWin * groundSkip;
-              vec3 winDay = (styleId >= 1.5 && styleId <= 2.5) ? vec3(0.18, 0.29, 0.40) : vec3(0.20, 0.24, 0.28);
-              diffuseColor.rgb = mix(diffuseColor.rgb, winDay, winMask * 0.58);
+              // Brick villa / house / neighborhood shop upper floors: brick courses + white PVC frame
+              float brickLine = step(0.88, fract(vMetersUv.y * 2.2));
+              diffuseColor.rgb *= mix(1.0, 0.93, brickLine * (styleId < 0.5 || styleId > 4.5 ? 0.8 : 0.25));
+              float outerFrame = step(0.18, f.x) * step(f.x, 0.82) * step(0.24, f.y) * step(f.y, 0.78) * step(3.2, vMetersUv.y);
+              float innerGlass = step(0.22, f.x) * step(f.x, 0.78) * step(0.28, f.y) * step(f.y, 0.74) * step(3.2, vMetersUv.y);
+              diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.88, 0.89, 0.90), outerFrame * 0.65);
+              diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.16, 0.21, 0.27), innerGlass * 0.82);
+              bGlassMask = innerGlass * 0.72;
             }
 
-            float slab = smoothstep(0.0, 0.12, f.y);
+            diffuseColor.rgb *= mix(1.0, 0.78, isAwningShadow);
+            float slab = smoothstep(0.0, 0.11, f.y);
             diffuseColor.rgb *= mix(0.86, 1.0, slab);
-            float ao = clamp(vMetersUv.y / 8.0, 0.72, 1.0);
+            float ao = clamp(vMetersUv.y / 8.5, 0.70, 1.0);
             diffuseColor.rgb *= ao;
           }
+          `
+        )
+        .replace(
+          '#include <roughnessmap_fragment>',
+          /* glsl */ `
+          #include <roughnessmap_fragment>
+          roughnessFactor = mix(roughnessFactor, 0.22, bGlassMask);
+          `
+        )
+        .replace(
+          '#include <metalnessmap_fragment>',
+          /* glsl */ `
+          #include <metalnessmap_fragment>
+          metalnessFactor = mix(metalnessFactor, 0.42, bGlassMask);
           `
         )
         .replace(
@@ -264,39 +346,39 @@ export class BuildingRenderer {
       ensureCap(20, 30);
       const x0 = cx - hw, x1 = cx + hw;
       const z0 = cz - hd, z1 = cz + hd;
-      // Front (+Z)
-      let b0 = pushVert(x0, y0, z1, 0, 0, 1, 0, 0, cr, cg, cb, -1, pd);
-      pushVert(x1, y0, z1, 0, 0, 1, 0, 0, cr, cg, cb, -1, pd);
-      pushVert(x1, y1, z1, 0, 0, 1, 0, 0, cr, cg, cb, -1, pd);
-      pushVert(x0, y1, z1, 0, 0, 1, 0, 0, cr, cg, cb, -1, pd);
+      // Front (+Z) — style -0.25 keeps mechanical penthouse solid concrete
+      let b0 = pushVert(x0, y0, z1, 0, 0, 1, 0, 0, cr, cg, cb, -0.25, pd);
+      pushVert(x1, y0, z1, 0, 0, 1, 0, 0, cr, cg, cb, -0.25, pd);
+      pushVert(x1, y1, z1, 0, 0, 1, 0, 0, cr, cg, cb, -0.25, pd);
+      pushVert(x0, y1, z1, 0, 0, 1, 0, 0, cr, cg, cb, -0.25, pd);
       idxS[iCur++] = b0; idxS[iCur++] = b0 + 1; idxS[iCur++] = b0 + 2;
       idxS[iCur++] = b0; idxS[iCur++] = b0 + 2; idxS[iCur++] = b0 + 3;
       // Back (-Z)
-      b0 = pushVert(x1, y0, z0, 0, 0, -1, 0, 0, cr, cg, cb, -1, pd);
-      pushVert(x0, y0, z0, 0, 0, -1, 0, 0, cr, cg, cb, -1, pd);
-      pushVert(x0, y1, z0, 0, 0, -1, 0, 0, cr, cg, cb, -1, pd);
-      pushVert(x1, y1, z0, 0, 0, -1, 0, 0, cr, cg, cb, -1, pd);
+      b0 = pushVert(x1, y0, z0, 0, 0, -1, 0, 0, cr, cg, cb, -0.25, pd);
+      pushVert(x0, y0, z0, 0, 0, -1, 0, 0, cr, cg, cb, -0.25, pd);
+      pushVert(x0, y1, z0, 0, 0, -1, 0, 0, cr, cg, cb, -0.25, pd);
+      pushVert(x1, y1, z0, 0, 0, -1, 0, 0, cr, cg, cb, -0.25, pd);
       idxS[iCur++] = b0; idxS[iCur++] = b0 + 1; idxS[iCur++] = b0 + 2;
       idxS[iCur++] = b0; idxS[iCur++] = b0 + 2; idxS[iCur++] = b0 + 3;
       // Right (+X)
-      b0 = pushVert(x1, y0, z1, 1, 0, 0, 0, 0, cr, cg, cb, -1, pd);
-      pushVert(x1, y0, z0, 1, 0, 0, 0, 0, cr, cg, cb, -1, pd);
-      pushVert(x1, y1, z0, 1, 0, 0, 0, 0, cr, cg, cb, -1, pd);
-      pushVert(x1, y1, z1, 1, 0, 0, 0, 0, cr, cg, cb, -1, pd);
+      b0 = pushVert(x1, y0, z1, 1, 0, 0, 0, 0, cr, cg, cb, -0.25, pd);
+      pushVert(x1, y0, z0, 1, 0, 0, 0, 0, cr, cg, cb, -0.25, pd);
+      pushVert(x1, y1, z0, 1, 0, 0, 0, 0, cr, cg, cb, -0.25, pd);
+      pushVert(x1, y1, z1, 1, 0, 0, 0, 0, cr, cg, cb, -0.25, pd);
       idxS[iCur++] = b0; idxS[iCur++] = b0 + 1; idxS[iCur++] = b0 + 2;
       idxS[iCur++] = b0; idxS[iCur++] = b0 + 2; idxS[iCur++] = b0 + 3;
       // Left (-X)
-      b0 = pushVert(x0, y0, z0, -1, 0, 0, 0, 0, cr, cg, cb, -1, pd);
-      pushVert(x0, y0, z1, -1, 0, 0, 0, 0, cr, cg, cb, -1, pd);
-      pushVert(x0, y1, z1, -1, 0, 0, 0, 0, cr, cg, cb, -1, pd);
-      pushVert(x0, y1, z0, -1, 0, 0, 0, 0, cr, cg, cb, -1, pd);
+      b0 = pushVert(x0, y0, z0, -1, 0, 0, 0, 0, cr, cg, cb, -0.25, pd);
+      pushVert(x0, y0, z1, -1, 0, 0, 0, 0, cr, cg, cb, -0.25, pd);
+      pushVert(x0, y1, z1, -1, 0, 0, 0, 0, cr, cg, cb, -0.25, pd);
+      pushVert(x0, y1, z0, -1, 0, 0, 0, 0, cr, cg, cb, -0.25, pd);
       idxS[iCur++] = b0; idxS[iCur++] = b0 + 1; idxS[iCur++] = b0 + 2;
       idxS[iCur++] = b0; idxS[iCur++] = b0 + 2; idxS[iCur++] = b0 + 3;
       // Top (+Y)
-      b0 = pushVert(x0, y1, z1, 0, 1, 0, 0, 0, cr, cg, cb, -1, pd);
-      pushVert(x1, y1, z1, 0, 1, 0, 0, 0, cr, cg, cb, -1, pd);
-      pushVert(x1, y1, z0, 0, 1, 0, 0, 0, cr, cg, cb, -1, pd);
-      pushVert(x0, y1, z0, 0, 1, 0, 0, 0, cr, cg, cb, -1, pd);
+      b0 = pushVert(x0, y1, z1, 0, 1, 0, 0, 0, cr, cg, cb, -0.25, pd);
+      pushVert(x1, y1, z1, 0, 1, 0, 0, 0, cr, cg, cb, -0.25, pd);
+      pushVert(x1, y1, z0, 0, 1, 0, 0, 0, cr, cg, cb, -0.25, pd);
+      pushVert(x0, y1, z0, 0, 1, 0, 0, 0, cr, cg, cb, -0.25, pd);
       idxS[iCur++] = b0; idxS[iCur++] = b0 + 1; idxS[iCur++] = b0 + 2;
       idxS[iCur++] = b0; idxS[iCur++] = b0 + 2; idxS[iCur++] = b0 + 3;
     };
@@ -413,28 +495,38 @@ export class BuildingRenderer {
             const rl = Math.hypot(rnx, rny, rnz) || 1;
             if (rny < 0) {
               rnx = -rnx; rny = -rny; rnz = -rnz;
-              const b0 = pushVert(x1, topY, z1, rnx / rl, rny / rl, rnz / rl, 0, 0, rr, rg, rb, -1, packedDist);
-              pushVert(cx, topY + ridgeH, cz, rnx / rl, rny / rl, rnz / rl, 0, 0, rr, rg, rb, -1, packedDist);
-              pushVert(x2, topY, z2, rnx / rl, rny / rl, rnz / rl, 0, 0, rr, rg, rb, -1, packedDist);
+              const b0 = pushVert(x1, topY, z1, rnx / rl, rny / rl, rnz / rl, 0, 0, rr, rg, rb, -0.25, packedDist);
+              pushVert(cx, topY + ridgeH, cz, rnx / rl, rny / rl, rnz / rl, 0, 0, rr, rg, rb, -0.25, packedDist);
+              pushVert(x2, topY, z2, rnx / rl, rny / rl, rnz / rl, 0, 0, rr, rg, rb, -0.25, packedDist);
               idxS[iCur++] = b0; idxS[iCur++] = b0 + 1; idxS[iCur++] = b0 + 2;
             } else {
-              const b0 = pushVert(x1, topY, z1, rnx / rl, rny / rl, rnz / rl, 0, 0, rr, rg, rb, -1, packedDist);
-              pushVert(x2, topY, z2, rnx / rl, rny / rl, rnz / rl, 0, 0, rr, rg, rb, -1, packedDist);
-              pushVert(cx, topY + ridgeH, cz, rnx / rl, rny / rl, rnz / rl, 0, 0, rr, rg, rb, -1, packedDist);
+              const b0 = pushVert(x1, topY, z1, rnx / rl, rny / rl, rnz / rl, 0, 0, rr, rg, rb, -0.25, packedDist);
+              pushVert(x2, topY, z2, rnx / rl, rny / rl, rnz / rl, 0, 0, rr, rg, rb, -0.25, packedDist);
+              pushVert(cx, topY + ridgeH, cz, rnx / rl, rny / rl, rnz / rl, 0, 0, rr, rg, rb, -0.25, packedDist);
               idxS[iCur++] = b0; idxS[iCur++] = b0 + 1; idxS[iCur++] = b0 + 2;
             }
           }
         } else {
-          // Shared indexed flat roof (only vCount verts instead of 3 * (vCount - 2)!)
+          // Shared indexed flat roof with normalized local UV & encoded roofStyleTag for parapet + green urethane!
           const roofMul = style === 2 ? 0.80 : style === 0 ? 0.84 : 0.90;
           const rr = Math.min(255, Math.round(br * roofMul));
           const rg = Math.min(255, Math.round(bg * roofMul));
           const rb = Math.min(255, Math.round(bb * roofMul));
+          const halfX = Math.max(2.0, (maxX - minX) * 0.5);
+          const halfZ = Math.max(2.0, (maxZ - minZ) * 0.5);
+          const roofStyleTag = -(style + 1.0 + seed * 0.99);
           const indices = earcut(flatCoords);
           ensureCap(vCount, indices.length);
           const baseVert = vCur;
           for (let j = 0; j < vCount; j++) {
-            pushVert(flatCoords[j * 2], topY, flatCoords[j * 2 + 1], 0, 1, 0, 0, 0, rr, rg, rb, -1, packedDist);
+            const fx = flatCoords[j * 2];
+            const fz = flatCoords[j * 2 + 1];
+            pushVert(
+              fx, topY, fz,
+              0, 1, 0,
+              (fx - cx) / halfX, (fz - cz) / halfZ,
+              rr, rg, rb, roofStyleTag, packedDist
+            );
           }
           for (let t = 0; t < indices.length; t += 3) {
             const i0 = indices[t], i1 = indices[t + 1], i2 = indices[t + 2];

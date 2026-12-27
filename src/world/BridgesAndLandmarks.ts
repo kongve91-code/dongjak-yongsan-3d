@@ -11,11 +11,21 @@ interface AnimatedTrain {
   yOffset: number;
 }
 
+interface AnimatedFerry {
+  mesh: THREE.Group;
+  curve: THREE.CatmullRomCurve3;
+  progress: number;
+  speed: number;
+  dir: 1 | -1;
+}
+
 export class BridgesAndLandmarks {
   readonly group = new THREE.Group();
   private readonly trains: AnimatedTrain[] = [];
+  private readonly ferries: AnimatedFerry[] = [];
   private readonly archAccentMats: THREE.MeshStandardMaterial[] = [];
   private readonly beaconLights: THREE.MeshBasicMaterial[] = [];
+  private readonly aviationBeacons: THREE.MeshBasicMaterial[] = [];
   private readonly fountainGroup = new THREE.Group();
   private fountainParticles: THREE.Points | null = null;
   private fountainVel: Float32Array | null = null;
@@ -95,6 +105,12 @@ export class BridgesAndLandmarks {
     this.buildNoryangjinFishMarket(meta, sampler);
     this.buildCAU310(meta, sampler);
     this.build63Square(meta, sampler);
+    this.buildHybeHQ(meta, sampler);
+    this.buildWarMemorial(meta, sampler);
+    this.buildYongsanStationIpark(meta, sampler);
+
+    // 3. Animated Han River Cruise Ferries (한강 유람선 — 3 vessels!)
+    this.spawnRiverFerries(meta);
   }
 
   private buildBridge(br: BridgeDef, waterLevel: number) {
@@ -115,6 +131,8 @@ export class BridgesAndLandmarks {
       isRamp ? 0xb45348 : isJamsu ? 0x6c7c93 : isRail ? 0x526071 : 0x525d6d
     );
     const colBike = new THREE.Color(0xc24c41); // Seoul Han River red-terracotta bike path!
+    const colLane = new THREE.Color(0xe2e8f0);
+    const colMedian = new THREE.Color(0x94a3b8);
     const colSide = new THREE.Color(
       br.style === 'arch_hangang'
         ? 0xdce4ec
@@ -174,6 +192,27 @@ export class BridgesAndLandmarks {
         const br1 = bR.clone().addScaledVector(right, -bw).add(new THREE.Vector3(0, yB, 0));
         const br2 = bR.clone().add(new THREE.Vector3(0, yB, 0));
         pushQuad(ar1, br1, br2, ar2, up, colBike);
+      }
+
+      // Road bridge concrete center median & crisp dashed white lane dividers (0 extra draw calls!)
+      if (!isRail && !isRamp && hw >= 8.5) {
+        const yM = 0.07;
+        const mW = 0.42;
+        const amL = a.clone().addScaledVector(right, -mW).add(new THREE.Vector3(0, yM, 0));
+        const amR = a.clone().addScaledVector(right, mW).add(new THREE.Vector3(0, yM, 0));
+        const bmL = b.clone().addScaledVector(right, -mW).add(new THREE.Vector3(0, yM, 0));
+        const bmR = b.clone().addScaledVector(right, mW).add(new THREE.Vector3(0, yM, 0));
+        pushQuad(amL, bmL, bmR, amR, up, colMedian);
+        if (i % 2 === 0) {
+          for (const side of [-1, 1]) {
+            const off = side * (hw * 0.48);
+            const al = a.clone().addScaledVector(right, off - 0.14).add(new THREE.Vector3(0, yM, 0));
+            const ar = a.clone().addScaledVector(right, off + 0.14).add(new THREE.Vector3(0, yM, 0));
+            const bl = b.clone().addScaledVector(right, off - 0.14).add(new THREE.Vector3(0, yM, 0));
+            const br2 = b.clone().addScaledVector(right, off + 0.14).add(new THREE.Vector3(0, yM, 0));
+            pushQuad(al, bl, br2, ar, up, colLane);
+          }
+        }
       }
 
       // Bottom soffit
@@ -369,7 +408,7 @@ export class BridgesAndLandmarks {
     const tube = new THREE.Mesh(new THREE.TubeGeometry(archCurve, 18, tubeRadius, 8, false), mat);
     this.group.add(tube);
 
-    // Vertical hanger cables
+    // Vertical hanger cables (+ overhead lateral cross-tie struts when paired twin arch)
     const cableMat = new THREE.LineBasicMaterial({ color: 0x9fb3c8, transparent: true, opacity: 0.72 });
     const lPts: THREE.Vector3[] = [];
     for (let i = 1; i < segs; i += 2) {
@@ -377,6 +416,25 @@ export class BridgesAndLandmarks {
     }
     const lg = new THREE.BufferGeometry().setFromPoints(lPts);
     this.group.add(new THREE.LineSegments(lg, cableMat));
+
+    if (sideOffset > 10 && archHeight >= 18) {
+      const tiePts: THREE.Vector3[] = [];
+      for (let i = 3; i < segs - 2; i += 2) {
+        const u = i / segs;
+        const t = t0 + (t1 - t0) * u;
+        const p = curve.getPointAt(t);
+        const tan = curve.getTangentAt(t).normalize();
+        const right = new THREE.Vector3(-tan.z, 0, tan.x);
+        const h = Math.sin(u * Math.PI) * archHeight;
+        tiePts.push(
+          p.clone().addScaledVector(right, sideOffset).add(new THREE.Vector3(0, h, 0)),
+          p.clone().addScaledVector(right, -sideOffset).add(new THREE.Vector3(0, h, 0))
+        );
+      }
+      if (tiePts.length > 0) {
+        this.group.add(new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(tiePts), cableMat));
+      }
+    }
   }
 
   private spawnTrain(
@@ -691,7 +749,129 @@ export class BridgesAndLandmarks {
     const body = new THREE.Mesh(new THREE.BoxGeometry(48, 250, 32), goldMat);
     body.position.y = 125;
     g.add(body);
+    this.addAviationBeacon(g, 0, 252, 0);
     this.group.add(g);
+  }
+
+  private addAviationBeacon(parent: THREE.Group, x: number, y: number, z: number) {
+    const mat = new THREE.MeshBasicMaterial({ color: 0xff2222 });
+    const bulb = new THREE.Mesh(new THREE.SphereGeometry(1.4, 8, 8), mat);
+    bulb.position.set(x, y, z);
+    parent.add(bulb);
+    this.aviationBeacons.push(mat);
+  }
+
+  private buildHybeHQ(meta: WorldMeta, sampler: WorldSampler) {
+    const [x, z] = latLonToWorld(meta, 37.5246, 126.9642);
+    const y = sampler.sampleTerrain(x, z);
+    const g = new THREE.Group();
+    g.position.set(x, y - 1, z);
+    const darkMat = new THREE.MeshStandardMaterial({ color: 0x1e242b, roughness: 0.34, metalness: 0.65 });
+    const louverMat = new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.45, metalness: 0.55 });
+    const body = new THREE.Mesh(new THREE.BoxGeometry(58, 84, 34), darkMat);
+    body.position.y = 42;
+    g.add(body);
+    for (let h = 14; h < 80; h += 12) {
+      const band = new THREE.Mesh(new THREE.BoxGeometry(59, 1.4, 35), louverMat);
+      band.position.y = h;
+      g.add(band);
+    }
+    this.addAviationBeacon(g, 24, 85.5, 12);
+    this.group.add(g);
+  }
+
+  private buildWarMemorial(meta: WorldMeta, sampler: WorldSampler) {
+    const [x, z] = latLonToWorld(meta, 37.5366, 126.9771);
+    const y = sampler.sampleTerrain(x, z);
+    const g = new THREE.Group();
+    g.position.set(x, y - 0.5, z);
+    const stone = new THREE.MeshStandardMaterial({ color: 0xe2dcd2, roughness: 0.68 });
+    const podium = new THREE.Mesh(new THREE.BoxGeometry(138, 8, 56), stone);
+    podium.position.y = 4;
+    const hall = new THREE.Mesh(new THREE.BoxGeometry(118, 22, 34), stone);
+    hall.position.y = 19;
+    const dome = new THREE.Mesh(new THREE.CylinderGeometry(16, 18, 8, 20), stone);
+    dome.position.y = 33;
+    g.add(podium, hall, dome);
+    this.group.add(g);
+  }
+
+  private buildYongsanStationIpark(meta: WorldMeta, sampler: WorldSampler) {
+    const [x, z] = latLonToWorld(meta, 37.5299, 126.9648);
+    const y = sampler.sampleTerrain(x, z);
+    const g = new THREE.Group();
+    g.position.set(x, y - 1, z);
+    const shell = new THREE.MeshStandardMaterial({ color: 0xcbd5e1, roughness: 0.28, metalness: 0.52 });
+    const turf = new THREE.MeshStandardMaterial({ color: 0x16a34a, roughness: 0.85 });
+    const glass = new THREE.MeshStandardMaterial({ color: 0x38bdf8, roughness: 0.14, metalness: 0.82 });
+    const base = new THREE.Mesh(new THREE.BoxGeometry(155, 36, 86), shell);
+    base.position.y = 18;
+    const frontGlass = new THREE.Mesh(new THREE.BoxGeometry(132, 26, 88), glass);
+    frontGlass.position.y = 19;
+    const court1 = new THREE.Mesh(new THREE.PlaneGeometry(42, 24), turf);
+    court1.rotation.x = -Math.PI / 2;
+    court1.position.set(-28, 36.4, 0);
+    const court2 = court1.clone();
+    court2.position.set(28, 36.4, 0);
+    g.add(base, frontGlass, court1, court2);
+    this.group.add(g);
+  }
+
+  private spawnRiverFerries(meta: WorldMeta) {
+    const waypoints: [number, number][] = [
+      [37.5270, 126.9420],
+      [37.5205, 126.9510],
+      [37.5150, 126.9590],
+      [37.5112, 126.9690],
+      [37.5108, 126.9815],
+      [37.5142, 126.9950],
+      [37.5175, 127.0070],
+    ];
+    const curve = new THREE.CatmullRomCurve3(
+      waypoints.map(([la, lo]) => {
+        const [wx, wz] = latLonToWorld(meta, la, lo);
+        return new THREE.Vector3(wx, meta.waterLevel + 0.15, wz);
+      })
+    );
+
+    const hullMat = new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.28, metalness: 0.2 });
+    const trimMat = new THREE.MeshStandardMaterial({ color: 0x0284c7, roughness: 0.35, metalness: 0.3 });
+    const cabinGlow = new THREE.MeshBasicMaterial({ color: 0xfef3c7 });
+    const wakeMat = new THREE.MeshBasicMaterial({
+      color: 0xe0f2fe,
+      transparent: true,
+      opacity: 0.32,
+      depthWrite: false,
+    });
+
+    const configs: { p: number; dir: 1 | -1; spd: number }[] = [
+      { p: 0.18, dir: 1, spd: 0.0085 },
+      { p: 0.56, dir: -1, spd: 0.0075 },
+      { p: 0.82, dir: -1, spd: 0.008 },
+    ];
+    for (const cfg of configs) {
+      const f = new THREE.Group();
+      const hull = new THREE.Mesh(new THREE.BoxGeometry(9.0, 3.0, 34), hullMat);
+      hull.position.y = 1.4;
+      const bow = new THREE.Mesh(new THREE.ConeGeometry(4.5, 8.5, 4), hullMat);
+      bow.rotation.x = Math.PI / 2;
+      bow.rotation.z = Math.PI / 4;
+      bow.position.set(0, 1.4, 21.0);
+      const stripe = new THREE.Mesh(new THREE.BoxGeometry(9.3, 0.7, 34.2), trimMat);
+      stripe.position.y = 1.0;
+      const deck2 = new THREE.Mesh(new THREE.BoxGeometry(7.6, 3.4, 24), hullMat);
+      deck2.position.set(0, 4.4, -1.5);
+      const winBand = new THREE.Mesh(new THREE.BoxGeometry(7.9, 1.5, 21.5), cabinGlow);
+      winBand.position.set(0, 4.5, -1.5);
+      const roof = new THREE.Mesh(new THREE.BoxGeometry(7.8, 0.4, 25), trimMat);
+      roof.position.set(0, 6.2, -1.5);
+      const wake = new THREE.Mesh(new THREE.PlaneGeometry(14, 38), wakeMat);
+      wake.rotation.x = -Math.PI / 2;
+      wake.position.set(0, 0.18, -33);
+      f.add(hull, bow, stripe, deck2, winBand, roof, wake);
+      this.group.add(f);
+      this.ferries.push({ mesh: f, curve, progress: cfg.p, speed: cfg.spd, dir: cfg.dir });
+    }
   }
 
   applyTheme(theme: ThemeId) {
@@ -737,11 +917,27 @@ export class BridgesAndLandmarks {
       tr.mesh.lookAt(tr.mesh.position.clone().add(tmpTan));
     }
 
-    // Animate N Seoul Tower beacon pulse color
+    // Animate N Seoul Tower beacon + tall-building red aviation warning beacons
     if (this.nTowerBeacon && this.nTowerBeacon.intensity > 0) {
       const hue = 0.54 + Math.sin(elapsedSec * 0.4) * 0.08;
       this.nTowerBeacon.color.setHSL(hue, 0.85, 0.6);
       this.beaconLights.forEach((m) => m.color.setHSL(hue, 0.85, 0.68));
+    }
+    const avPulse = Math.sin(elapsedSec * 3.4) > 0.2 ? 1.0 : 0.18;
+    for (let i = 0; i < this.aviationBeacons.length; i++) {
+      this.aviationBeacons[i].color.setRGB(1.8 * avPulse, 0.12 * avPulse, 0.12 * avPulse);
+    }
+
+    // Animate Han River cruise ferries (한강 유람선)
+    for (const fe of this.ferries) {
+      fe.progress += fe.speed * fe.dir * dt;
+      if (fe.progress > 0.96) { fe.progress = 0.96; fe.dir = -1; }
+      if (fe.progress < 0.04) { fe.progress = 0.04; fe.dir = 1; }
+      fe.curve.getPointAt(fe.progress, tmpPos);
+      fe.curve.getTangentAt(fe.progress, tmpTan);
+      tmpTan.multiplyScalar(fe.dir);
+      fe.mesh.position.copy(tmpPos);
+      fe.mesh.lookAt(tmpPos.x + tmpTan.x, tmpPos.y, tmpPos.z + tmpTan.z);
     }
 
     // Animate Banpo Rainbow Fountain water arcs

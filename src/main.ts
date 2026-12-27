@@ -1,4 +1,9 @@
 import * as THREE from 'three';
+import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
+import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
 import './styles.css';
 import {
   CourseDef,
@@ -161,12 +166,20 @@ async function fetchLiveWeather(): Promise<WeatherState> {
 function createSkyDome(): {
   mesh: THREE.Mesh;
   stars: THREE.Points;
-  updateTheme: (theme: ThemeId) => void;
+  updateTheme: (theme: ThemeId, sunDir: THREE.Vector3) => void;
+  updateTime: (elapsedSec: number) => void;
 } {
   const uniforms = {
     uTop: { value: new THREE.Color('#2563eb') },
     uHorizon: { value: new THREE.Color('#cfe7fb') },
     uBottom: { value: new THREE.Color('#8cb5d9') },
+    uSunDir: { value: new THREE.Vector3(-0.6, 0.45, 0.5).normalize() },
+    uSunColor: { value: new THREE.Color('#fff5d6') },
+    uCloudLit: { value: new THREE.Color('#ffffff') },
+    uCloudShade: { value: new THREE.Color('#9ab4cf') },
+    uCloudAmount: { value: 0.48 },
+    uNight: { value: 0.0 },
+    uTime: { value: 0.0 },
   };
   const mat = new THREE.ShaderMaterial({
     side: THREE.BackSide,
@@ -183,19 +196,76 @@ function createSkyDome(): {
       uniform vec3 uTop;
       uniform vec3 uHorizon;
       uniform vec3 uBottom;
+      uniform vec3 uSunDir;
+      uniform vec3 uSunColor;
+      uniform vec3 uCloudLit;
+      uniform vec3 uCloudShade;
+      uniform float uCloudAmount;
+      uniform float uNight;
+      uniform float uTime;
       varying vec3 vPos;
+
+      float skyHash(vec2 p) {
+        return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+      }
+      float skyNoise(vec2 p) {
+        vec2 i = floor(p);
+        vec2 f = fract(p);
+        vec2 u = f * f * (3.0 - 2.0 * f);
+        return mix(
+          mix(skyHash(i), skyHash(i + vec2(1.0, 0.0)), u.x),
+          mix(skyHash(i + vec2(0.0, 1.0)), skyHash(i + vec2(1.0, 1.0)), u.x),
+          u.y
+        );
+      }
+      float fbm(vec2 p) {
+        float v = 0.0;
+        float a = 0.5;
+        mat2 rot = mat2(0.8, 0.6, -0.6, 0.8);
+        for (int i = 0; i < 4; i++) {
+          v += a * skyNoise(p);
+          p = rot * p * 2.03 + vec2(11.3, 7.1);
+          a *= 0.5;
+        }
+        return v;
+      }
+
       void main() {
-        float h = vPos.y;
+        vec3 dir = normalize(vPos);
+        float h = dir.y;
         vec3 col = h >= 0.0
           ? mix(uHorizon, uTop, pow(clamp(h, 0.0, 1.0), 0.55))
           : mix(uHorizon, uBottom, clamp(-h * 3.0, 0.0, 1.0));
+
+        // Rayleigh/Mie solar or lunar disc + atmospheric scattering corona
+        vec3 sd = normalize(uSunDir);
+        float sunCos = max(dot(dir, sd), 0.0);
+        float disc = smoothstep(0.99940, 0.99988, sunCos) * (uNight > 0.5 ? 0.95 : 1.55);
+        float mie = (pow(sunCos, 6.0) * 0.16 + pow(sunCos, 48.0) * 0.30) * (uNight > 0.5 ? 0.18 : 0.65);
+        col += uSunColor * (disc + mie);
+
+        // Drifting 4-octave cumulus clouds with directional rim lighting
+        if (h > 0.02 && uCloudAmount > 0.02) {
+          vec2 cuv = dir.xz / (h + 0.15) * 1.35 + vec2(uTime * 0.0038, uTime * 0.0015);
+          float n = fbm(cuv);
+          float dens = smoothstep(1.0 - uCloudAmount, 1.02 - uCloudAmount * 0.45, n) * smoothstep(0.02, 0.20, h);
+          if (dens > 0.005) {
+            vec2 sunOff = normalize(sd.xz + vec2(0.001)) * 0.18;
+            float nLit = fbm(cuv + sunOff);
+            float lightMix = clamp((n - nLit) * 2.8 + 0.62, 0.0, 1.0);
+            vec3 cCol = mix(uCloudShade, uCloudLit, lightMix);
+            cCol += uSunColor * pow(sunCos, 8.0) * 0.38 * (1.0 - dens * 0.35);
+            col = mix(col, cCol, dens * (uNight > 0.5 ? 0.45 : 0.84));
+          }
+        }
+
         gl_FragColor = vec4(col, 1.0);
       }
     `,
   });
-  const mesh = new THREE.Mesh(new THREE.SphereGeometry(18000, 28, 16), mat);
+  const mesh = new THREE.Mesh(new THREE.SphereGeometry(18000, 32, 20), mat);
 
-  const sCount = 720;
+  const sCount = 780;
   const sPos = new Float32Array(sCount * 3);
   for (let i = 0; i < sCount; i++) {
     const theta = Math.random() * Math.PI * 2;
@@ -213,31 +283,57 @@ function createSkyDome(): {
   );
   stars.visible = false;
 
-  const updateTheme = (theme: ThemeId) => {
+  const updateTheme = (theme: ThemeId, sunDir: THREE.Vector3) => {
+    uniforms.uSunDir.value.copy(sunDir).normalize();
     if (theme === 'aerial') {
-      uniforms.uTop.value.set('#2c6fcb');
+      uniforms.uTop.value.set('#2262c2');
       uniforms.uHorizon.value.set('#d4e8fb');
       uniforms.uBottom.value.set('#8db4d6');
+      uniforms.uSunColor.value.set('#fff5d6');
+      uniforms.uCloudLit.value.set('#ffffff');
+      uniforms.uCloudShade.value.set('#8fb0cf');
+      uniforms.uCloudAmount.value = 0.48;
+      uniforms.uNight.value = 0.0;
       stars.visible = false;
     } else if (theme === 'twin') {
       uniforms.uTop.value.set('#050c1a');
       uniforms.uHorizon.value.set('#14253e');
       uniforms.uBottom.value.set('#07101f');
+      uniforms.uSunColor.value.set('#7dd3fc');
+      uniforms.uCloudAmount.value = 0.0;
+      uniforms.uNight.value = 1.0;
       stars.visible = true;
     } else if (theme === 'sunset') {
-      uniforms.uTop.value.set('#2a2a6b');
+      uniforms.uTop.value.set('#23255e');
       uniforms.uHorizon.value.set('#f59356');
       uniforms.uBottom.value.set('#7a3e3a');
+      uniforms.uSunColor.value.set('#ffb35c');
+      uniforms.uCloudLit.value.set('#ffd4a0');
+      uniforms.uCloudShade.value.set('#5a3958');
+      uniforms.uCloudAmount.value = 0.56;
+      uniforms.uNight.value = 0.25;
       stars.visible = false;
     } else {
       uniforms.uTop.value.set('#020617');
       uniforms.uHorizon.value.set('#13213e');
       uniforms.uBottom.value.set('#060c1a');
+      uniforms.uSunColor.value.set('#b9d4ff');
+      uniforms.uCloudLit.value.set('#1e2d48');
+      uniforms.uCloudShade.value.set('#08101f');
+      uniforms.uCloudAmount.value = 0.34;
+      uniforms.uNight.value = 1.0;
       stars.visible = true;
     }
   };
 
-  return { mesh, stars, updateTheme };
+  return {
+    mesh,
+    stars,
+    updateTheme,
+    updateTime: (elapsedSec: number) => {
+      uniforms.uTime.value = elapsedSec;
+    },
+  };
 }
 
 async function boot() {
@@ -307,8 +403,33 @@ async function boot() {
   const scene = new THREE.Scene();
   scene.fog = new THREE.FogExp2(0xd0e4f7, 0.00014);
 
+  // PBR IBL environment reflections for glass curtain walls, steel bridge arches, bike & glider!
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  const envRT = pmrem.fromScene(new RoomEnvironment(), 0.04);
+  scene.environment = envRT.texture;
+  scene.environmentIntensity = 0.24;
+  pmrem.dispose();
+
   const camera = new THREE.PerspectiveCamera(62, window.innerWidth / window.innerHeight, 0.8, 19000);
   scene.add(camera);
+
+  // Selective Half-Float MSAA HDR Bloom Composer (lazily created for high-quality dusk/night/twin)
+  let composer: EffectComposer | null = null;
+  let bloomPass: UnrealBloomPass | null = null;
+  const ensureComposer = () => {
+    if (composer) return;
+    const w = Math.max(1, window.innerWidth);
+    const h = Math.max(1, window.innerHeight);
+    const rt = new THREE.WebGLRenderTarget(w, h, { type: THREE.HalfFloatType, samples: 4 });
+    composer = new EffectComposer(renderer, rt);
+    composer.setPixelRatio(getTargetDpr(qualityMode));
+    composer.setSize(w, h);
+    composer.addPass(new RenderPass(scene, camera));
+    // High threshold (1.05) ensures ONLY true HDR lamps/lit windows/beacons bloom — crisp readable walls & signs!
+    bloomPass = new UnrealBloomPass(new THREE.Vector2(w, h), 0.18, 0.38, 1.05);
+    composer.addPass(bloomPass);
+    composer.addPass(new OutputPass());
+  };
 
   const hemiLight = new THREE.HemisphereLight(0xdbeafe, 0x475569, 0.95);
   const sunLight = new THREE.DirectionalLight(0xfff6e5, 1.9);
@@ -334,7 +455,7 @@ async function boot() {
     qualityMode === 'eco'
   );
   const bridgesAndLandmarks = new BridgesAndLandmarks(meta, vectors, sampler);
-  const roadAndCourse = new RoadAndCourseRenderer(vectors, sampler);
+  const roadAndCourse = new RoadAndCourseRenderer(vectors, sampler, qualityMode === 'eco');
 
   setLoading(56, '동작·용산 4.3만 동 3D 건물 청크 생성 중...');
   await nextPaint();
@@ -459,6 +580,12 @@ async function boot() {
     qualityMode = next;
     renderer.setPixelRatio(getTargetDpr(qualityMode));
     renderer.setSize(window.innerWidth, window.innerHeight);
+    if (next === 'high') {
+      ensureComposer();
+      composer?.setPixelRatio(getTargetDpr(qualityMode));
+      composer?.setSize(window.innerWidth, window.innerHeight);
+      bloomPass?.resolution.set(window.innerWidth, window.innerHeight);
+    }
     hud.setQualityUI(qualityMode);
     if (next === 'high' && !loaded4kOrtho && !loading4kOrtho) {
       loading4kOrtho = true;
@@ -475,50 +602,57 @@ async function boot() {
 
   const applyTheme = (theme: ThemeId) => {
     currentTheme = theme;
-    sky.updateTheme(theme);
     const sunDir = new THREE.Vector3();
     if (theme === 'aerial') {
       sunLight.color.setHex(0xfff6e5);
-      sunLight.intensity = 1.95;
+      sunLight.intensity = 1.9;
       sunLight.position.set(-1800, 2600, 1400);
       hemiLight.color.setHex(0xdbeafe);
       hemiLight.groundColor.setHex(0x475569);
-      hemiLight.intensity = 0.95;
+      hemiLight.intensity = 0.88;
       (scene.fog as THREE.FogExp2).color.setHex(0xcce2f7);
       (scene.fog as THREE.FogExp2).density = 0.00012;
-      renderer.toneMappingExposure = 1.08;
+      scene.environmentIntensity = 0.24;
+      renderer.toneMappingExposure = 1.02;
     } else if (theme === 'twin') {
       sunLight.color.setHex(0x7dd3fc);
-      sunLight.intensity = 1.3;
+      sunLight.intensity = 1.2;
       sunLight.position.set(1400, 2200, -1000);
       hemiLight.color.setHex(0x1e3a5f);
       hemiLight.groundColor.setHex(0x0b1526);
-      hemiLight.intensity = 0.85;
+      hemiLight.intensity = 0.72;
       (scene.fog as THREE.FogExp2).color.setHex(0x0d1a2e);
       (scene.fog as THREE.FogExp2).density = 0.00011;
-      renderer.toneMappingExposure = 1.05;
+      scene.environmentIntensity = 0.08;
+      renderer.toneMappingExposure = 1.02;
     } else if (theme === 'sunset') {
-      sunLight.color.setHex(0xff9b54);
-      sunLight.intensity = 2.4;
-      sunLight.position.set(-3400, 560, 200);
+      sunLight.color.setHex(0xff9448);
+      sunLight.intensity = 2.05;
+      sunLight.position.set(-3400, 430, -120);
       hemiLight.color.setHex(0xf9a870);
       hemiLight.groundColor.setHex(0x2a1f3d);
-      hemiLight.intensity = 0.8;
-      (scene.fog as THREE.FogExp2).color.setHex(0xd67c5c);
+      hemiLight.intensity = 0.62;
+      (scene.fog as THREE.FogExp2).color.setHex(0xc96c4c);
       (scene.fog as THREE.FogExp2).density = 0.00015;
-      renderer.toneMappingExposure = 1.02;
+      scene.environmentIntensity = 0.14;
+      renderer.toneMappingExposure = 0.94;
     } else {
       sunLight.color.setHex(0x6366f1);
-      sunLight.intensity = 0.6;
+      sunLight.intensity = 0.52;
       sunLight.position.set(1200, 1800, 1000);
       hemiLight.color.setHex(0x1e293b);
       hemiLight.groundColor.setHex(0x090f1d);
-      hemiLight.intensity = 0.55;
+      hemiLight.intensity = 0.44;
       (scene.fog as THREE.FogExp2).color.setHex(0x070e1d);
       (scene.fog as THREE.FogExp2).density = 0.00013;
-      renderer.toneMappingExposure = 1.15;
+      scene.environmentIntensity = 0.03;
+      renderer.toneMappingExposure = 1.04;
     }
     sunDir.copy(sunLight.position).normalize();
+    sky.updateTheme(theme, sunDir);
+    if (qualityMode === 'high' && theme !== 'aerial') {
+      ensureComposer();
+    }
     terrainAndWater.applyTheme(theme, sunDir);
     buildings.applyTheme(theme);
     bridgesAndLandmarks.applyTheme(theme);
@@ -733,8 +867,14 @@ async function boot() {
   window.addEventListener('resize', () => {
     camera.aspect = window.innerWidth / window.innerHeight;
     camera.updateProjectionMatrix();
-    renderer.setPixelRatio(getTargetDpr(qualityMode));
+    const dpr = getTargetDpr(qualityMode);
+    renderer.setPixelRatio(dpr);
     renderer.setSize(window.innerWidth, window.innerHeight);
+    if (composer) {
+      composer.setPixelRatio(dpr);
+      composer.setSize(window.innerWidth, window.innerHeight);
+      bloomPass?.resolution.set(window.innerWidth, window.innerHeight);
+    }
   });
 
   fetchLiveWeather().then((w) => {
@@ -981,10 +1121,11 @@ async function boot() {
 
     sky.mesh.position.set(camera.position.x, 0, camera.position.z);
     sky.stars.position.set(camera.position.x, 0, camera.position.z);
+    sky.updateTime(elapsed);
 
     terrainAndWater.update(elapsed);
     bridgesAndLandmarks.update(dt, elapsed);
-    roadAndCourse.update(elapsed);
+    roadAndCourse.update(dt, elapsed);
     if (signboards) {
       signboards.update(
         elapsed,
@@ -997,7 +1138,11 @@ async function boot() {
     }
 
     if (doRender) {
-      renderer.render(scene, camera);
+      if (qualityMode === 'high' && currentTheme !== 'aerial' && composer) {
+        composer.render();
+      } else {
+        renderer.render(scene, camera);
+      }
     }
   }
 
